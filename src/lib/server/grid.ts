@@ -71,6 +71,18 @@ export async function buildGrid(): Promise<void> {
 		const { nx, ny, pts } = gridPoints();
 		const models = config.grid.models;
 		const series = await src.grid(pts, models, GRID_VARS, config.grid.hours);
+		const missing = series.filter((s) => !s || s.length === 0).length;
+		if (missing > 0) {
+			log(`grid: ${missing} of ${pts.length} points came back empty`);
+			// Keep a complete older grid rather than replace it with a partial one, and retry soon.
+			if (missing / pts.length > 0.02) {
+				setTimeout(() => buildGrid().catch(() => {}), 10 * 60_000).unref?.();
+				if (getGrid('temp')) {
+					markSource('grid', 'Map grid', false, `${missing} of ${pts.length} points failed; kept the previous grid, retrying in 10 min`);
+					return;
+				}
+			}
+		}
 		const now = Date.now();
 		const start = Math.floor(now / HOUR) * HOUR;
 		const times: number[] = [];

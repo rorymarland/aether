@@ -36,6 +36,8 @@ export const VERIFY_VARS: VarKey[] = ['temp', 'dewpoint', 'windSpeed', 'gust', '
 
 /** Model ids that Open-Meteo rejected (unknown model). Skipped until restart. */
 const rejected = new Set<string>();
+/** Models the Previous Runs archive doesn't carry. */
+const previousRejected = new Set<string>();
 
 function weightFor(nLoc: number, nVars: number, nModels: number, days: number): number {
 	// Open-Meteo counts requests with >10 variables or >14 days as multiple calls, and each
@@ -284,7 +286,7 @@ export async function fetchPreviousRuns(
 		for (let d = 1; d <= maxLeadDay; d++) cols.push(`${om}_previous_day${d}`);
 	}
 	const out: { model: string; var: VarKey; leadDay: number; t: number; value: number }[] = [];
-	const live = models.filter((m) => !rejected.has(m));
+	const live = models.filter((m) => !rejected.has(m) && !previousRejected.has(m));
 	for (let i = 0; i < live.length; i += 4) {
 		const group = live.slice(i, i + 4);
 		const url =
@@ -311,6 +313,12 @@ export async function fetchPreviousRuns(
 				timeoutMs: 40000
 			});
 		} catch (e) {
+			// A model the archive doesn't carry fails the whole group: split it and try singly.
+			if (e instanceof HttpError && e.status === 400 && group.length > 1) {
+				for (const m of group) out.push(...(await fetchPreviousRuns(lat, lon, [m], vars, pastDays, maxLeadDay)));
+				continue;
+			}
+			if (e instanceof HttpError && e.status === 400) previousRejected.add(group[0]);
 			markSource('open-meteo-previous', 'Open-Meteo previous runs', false, (e as Error).message);
 			continue;
 		}

@@ -117,7 +117,15 @@ export async function fetchMetNo(lat: number, lon: number): Promise<Series[]> {
 		markSource('met-norway', 'MET Norway Locationforecast', true);
 		return [s];
 	} catch (e) {
-		markSource('met-norway', 'MET Norway Locationforecast', false, (e as Error).message);
+		const msg = (e as Error).message;
+		markSource(
+			'met-norway',
+			'MET Norway Locationforecast',
+			false,
+			msg.includes('HTTP 403')
+				? 'MET Norway refused the request (403). It requires a User-Agent with real contact details: set AETHER_USER_AGENT to something like "Aether/0.1 you@yourdomain" (not example.com).'
+				: msg
+		);
 		return [];
 	}
 }
