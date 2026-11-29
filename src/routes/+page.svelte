@@ -6,6 +6,7 @@
 	import type { Observation, PointForecast, SavedLocation } from '#lib/shared/types.ts';
 	import { loadField, type Field, clearFieldCache } from '#lib/client/grid.ts';
 	import { renderField, isobars, WindParticles } from '#lib/client/map/render.ts';
+	import { addTerrain, set3D, setTerrainVisible, setupTerrainProtocols, tuneBasemap } from '#lib/client/map/terrain.ts';
 	import { SCALES, DARK_CLOUD, WIND_UNITS, cssColour, temp, wind, fmtHour, ago, type WindUnit } from '#lib/client/scales.ts';
 	import Panel from '#lib/client/components/Panel.svelte';
 	import Timeline from '#lib/client/components/Timeline.svelte';
@@ -48,6 +49,8 @@
 	let showParticles = $state(true);
 	let showIsobars = $state(true);
 	let showStations = $state(true);
+	let showTerrain = $state(true);
+	let show3D = $state(false);
 
 	// ---------- data ----------
 	let field = $state<Field | null>(null);
@@ -146,7 +149,7 @@
 					[west, south]
 				]
 			});
-			map.addLayer({ id: 'field', type: 'raster', source: 'field', paint: { 'raster-opacity': 0.78, 'raster-resampling': 'linear', 'raster-fade-duration': 0 } }, before);
+			map.addLayer({ id: 'field', type: 'raster', source: 'field', paint: { 'raster-opacity': 0.72, 'raster-resampling': 'linear', 'raster-fade-duration': 0 } }, before);
 		}
 		if (!map.getSource('coast')) {
 			// Crisp coastline drawn above the field so land stays readable under any layer.
@@ -206,6 +209,18 @@
 				});
 			}
 		}
+		tuneBasemap(map, theme === 'dark');
+		try {
+			addTerrain(map, {
+				dark: theme === 'dark',
+				// Positron: under parks and water. Offline fallback: just above the land fill.
+				baseBefore: map.getLayer('park') ? 'park' : map.getLayer('water') ? 'water' : 'coast',
+				overBefore: 'coast-overlay'
+			});
+		} catch (e) {
+			console.warn('terrain layers unavailable', e);
+		}
+		if (show3D) set3D(map, true);
 		applyVisibility();
 		drawField();
 		drawIsobars();
@@ -218,6 +233,7 @@
 		vis('isobars', showIsobars);
 		vis('isobar-labels', showIsobars);
 		vis('stations', showStations);
+		setTerrainVisible(map, showTerrain);
 		vis('station-labels', showStations);
 		if (particles) {
 			if (showParticles && fieldU) particles.start();
@@ -234,7 +250,7 @@
 		map.addSource('radar', { type: 'canvas', canvas: radarCanvas, coordinates: coords, animate: false });
 		map.addLayer(
 			{ id: 'radar', type: 'raster', source: 'radar', layout: { visibility: 'none' }, paint: { 'raster-opacity': 0.9, 'raster-resampling': 'linear', 'raster-fade-duration': 0 } },
-			map.getLayer('coast-overlay') ? 'coast-overlay' : firstSymbolId()
+			map.getLayer('topo-hillshade-over') ? 'topo-hillshade-over' : map.getLayer('coast-overlay') ? 'coast-overlay' : firstSymbolId()
 		);
 	}
 
@@ -451,6 +467,7 @@
 		void showIsobars;
 		void showStations;
 		void showParticles;
+		void showTerrain;
 		applyVisibility();
 		if (showIsobars) drawIsobars();
 	});
@@ -501,8 +518,11 @@
 		showParticles = stored('particles', '1') === '1';
 		showIsobars = stored('isobars', '1') === '1';
 		showStations = stored('stations', '1') === '1';
+		showTerrain = stored('terrain', '1') === '1';
+		show3D = stored('3d', '0') === '1';
 
 		maplibregl.setWorkerUrl(workerUrl);
+		setupTerrainProtocols(maplibregl as never);
 		(async () => {
 			const style = await styleFor(theme);
 			const m = new maplibregl.Map({
@@ -518,6 +538,8 @@
 				attributionControl: false
 			});
 			map = m;
+			// Handy for debugging from the browser console.
+			(window as unknown as { __aether: unknown }).__aether = { map: m };
 			m.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: 'Forecast data: Open-Meteo, MET Norway, Met Office, NOAA AWC. Radar: contains Met Office data © Crown copyright, CC BY-SA 4.0' }), 'bottom-left');
 			m.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
 			m.on('style.load', addOverlays);
@@ -692,6 +714,8 @@
 			<label><input type="checkbox" bind:checked={showParticles} onchange={() => persist('particles', showParticles ? '1' : '0')} />Wind flow</label>
 			<label><input type="checkbox" bind:checked={showIsobars} onchange={() => persist('isobars', showIsobars ? '1' : '0')} />Isobars</label>
 			<label><input type="checkbox" bind:checked={showStations} onchange={() => persist('stations', showStations ? '1' : '0')} />Stations</label>
+			<label><input type="checkbox" bind:checked={showTerrain} onchange={() => persist('terrain', showTerrain ? '1' : '0')} />Terrain</label>
+			<label><input type="checkbox" bind:checked={show3D} onchange={() => { persist('3d', show3D ? '1' : '0'); if (map) set3D(map, show3D); }} />3D</label>
 		</div>
 	</footer>
 
