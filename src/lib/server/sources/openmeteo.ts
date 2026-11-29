@@ -5,6 +5,7 @@ import { config } from '../config.ts';
 import { fetchJson, HttpError, qs } from '../http.ts';
 import { markSource, usageToday } from '../db.ts';
 import type { Series, VarKey } from '#lib/shared/types.ts';
+import { ensembleInfo } from '#lib/shared/models.ts';
 
 export const OM_VARS: Partial<Record<VarKey, string>> = {
 	temp: 'temperature_2m',
@@ -230,10 +231,10 @@ export async function fetchEnsemble(lat: number, lon: number, model: string, var
 			timeoutMs: 30000
 		});
 		const s = parseEnsemble(json, model, vars);
-		markSource(`ens:${model}`, `Ensemble ${model}`, s.length > 0, s.length ? undefined : 'no members', `${s.length} members`);
+		markSource(`ens:${model}`, `${ensembleInfo(model).label} ensemble`, s.length > 0, s.length ? undefined : 'no members', `${s.length} members`);
 		return s;
 	} catch (e) {
-		markSource(`ens:${model}`, `Ensemble ${model}`, false, (e as Error).message);
+		markSource(`ens:${model}`, `${ensembleInfo(model).label} ensemble`, false, (e as Error).message);
 		return [];
 	}
 }

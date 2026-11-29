@@ -1,10 +1,9 @@
 // Background jobs. Each job reschedules itself after it finishes, so a slow run can never
 // overlap with the next one.
 import { config } from './config.ts';
-import { kvGet } from './db.ts';
 import { buildGrid, getGrid } from './grid.ts';
 import { getPoint, getWarnings } from './point.ts';
-import { collectObs, log, prune, recomputeSkill, runVerification, savedLocations, scorePending } from './verify.ts';
+import { collectObs, errorCount, log, prune, recomputeSkill, runVerification, savedLocations, scorePending } from './verify.ts';
 
 const MIN = 60_000;
 let started = false;
@@ -47,6 +46,10 @@ export function startScheduler() {
 	// If there's no cached grid at all, build one straight away; otherwise wait a little.
 	every('grid', config.grid.refreshMinutes, () => buildGrid(), getGrid('temp') ? 2 * MIN : 5_000);
 	every('saved locations', config.point.refreshMinutes, () => refreshSavedLocations(), 15_000);
-	every('verification', config.verify.refreshMinutes, () => runVerification(), kvGet('skill:rows') ? 10 * MIN : 45_000);
+	every('verification', config.verify.refreshMinutes, async () => {
+		await runVerification();
+		// New weights: re-blend saved locations straight away.
+		await refreshSavedLocations();
+	}, errorCount() > 0 ? 10 * MIN : 45_000);
 	every('prune', 24 * 60, async () => prune(), 60 * MIN);
 }

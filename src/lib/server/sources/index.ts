@@ -7,6 +7,7 @@ import * as metno from './metno.ts';
 import * as mo from './metoffice.ts';
 import * as metar from './metar.ts';
 import * as mock from './mock.ts';
+import { ensembleInfo } from '#lib/shared/models.ts';
 
 const M = config.mock;
 
@@ -29,7 +30,7 @@ export async function grid(points: { lat: number; lon: number }[], models: strin
 
 export async function ensemble(lat: number, lon: number, model: string, vars: VarKey[], days: number, members: number): Promise<Series[]> {
 	if (M) {
-		mockOk(`ens:${model}`, `Ensemble ${model}`);
+		mockOk(`ens:${model}`, `${ensembleInfo(model).label} ensemble`);
 		return mock.mockEnsemble(lat, lon, model, vars, days);
 	}
 	return om.fetchEnsemble(lat, lon, model, vars, days, members);
