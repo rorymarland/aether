@@ -80,7 +80,7 @@ export const config = {
 		bootstrapDays: num('AETHER_VERIFY_BOOTSTRAP_DAYS', 10),
 		/** Half-life of error memory, days. */
 		halfLifeDays: num('AETHER_SKILL_HALFLIFE_DAYS', 10),
-		retentionDays: num('AETHER_RETENTION_DAYS', 90)
+		retentionDays: num('AETHER_RETENTION_DAYS', 60)
 	},
 
 	openMeteo: {

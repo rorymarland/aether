@@ -941,5 +941,9 @@
 		.legend-wrap {
 			display: none;
 		}
+		:global(.maplibregl-ctrl-bottom-right),
+		:global(.maplibregl-ctrl-bottom-left) {
+			bottom: calc(46vh + 150px);
+		}
 	}
 </style>

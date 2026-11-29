@@ -1,5 +1,105 @@
 # Aether
 
-Self-hosted, multi-model weather forecasting. Aether pulls every free public forecast source it can, scores each one against real observations, and blends them into a single probabilistic forecast that should beat any individual source.
+Self-hosted, multi-model weather forecasting. Aether pulls in every free public forecast source it can reach, scores each one against real observations, and blends them into a single probabilistic forecast that is designed to beat any individual source. The weather is shown mostly on a map, with an expandable panel for the detail.
 
-Work in progress: full documentation lands with the first release.
+![Aether map view](docs/screenshot.png)
+
+## Why a blend beats a single model
+
+No single weather model is best everywhere, for every variable, at every lead time. A weighted consensus of independent models, corrected for each model's known biases, is consistently more accurate than its members on average. This is the idea behind the Met Office's IMPROVER and the US National Blend of Models. Aether does a smaller, self-hosted version of the same thing, and proves it with its own scoreboard.
+
+For every hour and variable:
+
+1. **Gather.** Around 17 raw NWP models from Open-Meteo, plus MET Norway, plus Met Office Global Spot (optional key), plus 140+ ensemble members (ECMWF ENS, MOGREPS-G, MOGREPS-UK, ICON-EPS, GEFS).
+2. **Verify.** Every few hours Aether fetches what each model *previously* forecast for the past few days (Open-Meteo's Previous Runs API) and compares it with METAR observations from nearby airfields. Sources without an archive (MET Norway, Met Office, and Aether itself) are snapshotted and scored when the time arrives. On first start it bootstraps from the last 10 days, so weights are meaningful from the first hour.
+3. **Correct.** Each model's rolling bias per variable and lead day is subtracted, using a station-local bias when the point is near a verifying station.
+4. **Weight.** Each model gets weight 1/RMSE², with RMSE shrunk towards a sensible prior when samples are few (empirical Bayes), and errors decaying with a 10-day half-life so models that have a bad spell lose weight quickly. Models from the same family (UKV inside UKMO Global, ICON-D2 inside ICON) share weight so correlated models don't double-count.
+5. **Blend.** The weighted pool is treated as a Gaussian mixture (Bayesian Model Averaging style), giving a mean plus 10/25/50/75/90th percentiles. Rain and cloud use weighted empirical quantiles. Ensembles widen the distribution without swamping the mean.
+6. **Derive.** Rain probability is the weighted wet fraction of the pool. The weather icon is derived from the blended numbers, so it never contradicts them.
+
+The **Accuracy** tab shows mean absolute error by source and lead day, with Aether ranked against every model. If the blend ever stops winning, you'll see it.
+
+An honest caveat: beating any *raw* model is the expected outcome. Beating the Met Office's own post-processed site forecast is a much higher bar, which is why it's included as a source and scored alongside everything else.
+
+## Sources
+
+| Source | What | Key | Notes |
+|---|---|---|---|
+| [Open-Meteo](https://open-meteo.com/) | ~17 deterministic models, 5 ensembles, previous runs, geocoding | None | Free for non-commercial use, ~10,000 calls/day. CC BY 4.0 |
+| [MET Norway Locationforecast](https://api.met.no/) | Post-processed global forecast with own probabilities | None | Requires an identifying User-Agent. CC BY 4.0 |
+| [Met Office DataHub](https://datahub.metoffice.gov.uk/) Global Spot | Post-processed site forecast | Free key | 360 calls/day; used for saved locations |
+| Met Office DataHub land observations | Hourly obs, ~150 UK sites | Free key | Optional extra ground truth |
+| [NOAA Aviation Weather Center](https://aviationweather.gov/data/api/) | METAR observations | None | Default verification truth |
+| Met Office warnings RSS | National Severe Weather Warnings | None | Shown in the panel |
+| [RainViewer](https://www.rainviewer.com/api.html) | Radar mosaic (latest frame) | None | Personal use; zoom ≤ 7 since 2026 |
+| [OpenFreeMap](https://openfreemap.org/) | Basemap | None | Falls back to a bundled Natural Earth coastline |
+
+Models currently requested: Met Office UKV and Global, ECMWF IFS and AIFS, DWD ICON-D2/EU/Global, KNMI and DMI HARMONIE, Météo-France ARPEGE and AROME HD, NOAA GFS, GraphCast, CMC GEM, JMA GSM, BOM ACCESS-G, CMA GRAPES. Models outside their domain for a point are dropped automatically, and any model id Open-Meteo retires is skipped rather than breaking the request.
+
+## Running it on a NAS
+
+Only `docker-compose.yml` and `.env` are needed locally; the app comes from the published image.
+
+```bash
+mkdir aether && cd aether
+curl -O https://raw.githubusercontent.com/rorymarland/aether/main/docker-compose.yml
+curl -o .env https://raw.githubusercontent.com/rorymarland/aether/main/.env.example
+# edit .env: home location, User-Agent contact, optional Met Office keys
+docker compose up -d
+```
+
+Open `http://<nas>:3080`. The first start takes a minute or two: Aether builds the map grid, fetches observations, and bootstraps verification from the last 10 days. Everything persists in `./data` (a single SQLite file).
+
+To update: `docker compose pull && docker compose up -d`.
+
+Put it behind your reverse proxy as usual; it's a plain HTTP app on port 3000 inside the container.
+
+### Mock mode
+
+`AETHER_MOCK=1` runs the whole pipeline on a synthetic atmosphere: a travelling Atlantic low sampled by fake models with different skill, and fake observations. Useful for UI work without network access, and as an end-to-end test: the verification loop should rediscover which fake models are good.
+
+## Configuration
+
+All settings are environment variables; see [`.env.example`](.env.example) for the full list with comments. The important ones:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AETHER_HOME_NAME/LAT/LON` | Edinburgh | Seeded home location |
+| `AETHER_USER_AGENT` | Aether/0.1 | Include a contact for MET Norway |
+| `METOFFICE_SPOT_API_KEY` | | Enables Met Office Global Spot |
+| `AETHER_GRID_BBOX` | `-11,49.5,2.5,61` | Map field region (UK & Ireland) |
+| `AETHER_GRID_STEP` | `0.5` | Grid spacing in degrees; cost scales with point count |
+| `AETHER_GRID_MODELS` | UKMO Global, ECMWF IFS, ICON Global | Models blended for map fields |
+| `AETHER_VERIFY_ICAO` | nearest to saved locations | Explicit METAR stations for scoring |
+| `OPEN_METEO_DAILY_BUDGET` | 9000 | Soft cap; the grid skips a refresh rather than exceed it |
+
+The **Sources** tab shows today's estimated API usage against these budgets and the health of every feed.
+
+## API
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/point?lat=&lon=` | Blended hourly and daily forecast with percentiles, per-model series, weights |
+| `GET /api/grid/{temp,precip,windSpeed,gust,cloud,pressure,windU,windV,spread}` | Blended map field, int16 base64 |
+| `GET /api/obs` | Latest METAR observations |
+| `GET /api/skill` | Verification statistics by model, variable and lead day |
+| `GET /api/status` | Source health, API usage, counts |
+| `GET/POST/DELETE /api/locations` | Saved locations |
+| `GET /api/warnings` | Active Met Office warnings |
+
+Handy for Home Assistant: a REST sensor on `/api/point` for your home gives you the blended temperature and rain probability.
+
+## Development
+
+```bash
+npm install
+AETHER_MOCK=1 npm run dev     # synthetic data, no network needed
+npm test                      # blending, skill and parser tests
+npm run check                 # type check
+```
+
+Stack: SvelteKit 3 + TypeScript, better-sqlite3, MapLibre GL, d3-contour. Server code is in `src/lib/server` (sources, verification, blender, scheduler); the map and panel are in `src/lib/client` and `src/routes`.
+
+## Licence and attribution
+
+Source code: [PolyForm Noncommercial 1.0.0](LICENSE). Weather data remains under its providers' terms: Open-Meteo and MET Norway data are CC BY 4.0; Met Office data under the DataHub terms; radar from RainViewer for personal use; basemap © OpenFreeMap, © OpenStreetMap contributors; coastline from Natural Earth (public domain).

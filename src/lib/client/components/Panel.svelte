@@ -576,6 +576,7 @@
 			width: auto;
 			height: 46vh;
 			border-radius: 14px 14px 0 0;
+			background: var(--surface-solid);
 		}
 		.panel.expanded {
 			height: 88vh;

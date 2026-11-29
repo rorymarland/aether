@@ -17,12 +17,15 @@
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch"
 	},
 	"devDependencies": {
+		"@fontsource-variable/instrument-sans": "^5.3.0",
 		"@sveltejs/adapter-node": "^6.0.6",
 		"@sveltejs/kit": "^3.2.0",
 		"@sveltejs/vite-plugin-svelte": "^7.3.1",
 		"@types/better-sqlite3": "^9.6.0",
 		"@types/d3-contour": "^3.0.6",
 		"@types/node": "^26.6.11",
+		"d3-contour": "^4.0.3",
+		"maplibre-gl": "^6.20.0",
 		"svelte": "^5.57.3",
 		"svelte-check": "^4.7.8",
 		"typescript": "^6.0.3",
@@ -30,9 +33,9 @@
 		"vitest": "^5.1.2"
 	},
 	"dependencies": {
-		"@fontsource-variable/instrument-sans": "^5.3.0",
-		"better-sqlite3": "^13.2.0",
-		"d3-contour": "^4.0.3",
-		"maplibre-gl": "^6.20.0"
+		"better-sqlite3": "^13.2.0"
+	},
+	"engines": {
+		"node": ">=22.17"
 	}
 }

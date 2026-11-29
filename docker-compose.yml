@@ -1,0 +1,13 @@
+# Aether on the NAS. Only this file and .env are needed locally; everything else is in the image.
+services:
+  aether:
+    image: ghcr.io/rorymarland/aether:latest
+    container_name: aether
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: Europe/London
+    ports:
+      - "${AETHER_PORT:-3080}:3000"
+    volumes:
+      - ./data:/data
