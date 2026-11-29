@@ -115,7 +115,15 @@ export const config = {
 
 	radar: {
 		enabled: bool('RADAR_ENABLED', true),
-		url: 'https://api.rainviewer.com/public/weather-maps.json'
+		/** Met Office UK 1 km rain-rate composite, AWS Open Data (CC BY-SA 4.0). */
+		baseUrl: str('RADAR_BASE_URL', 'https://met-office-radar-obs-data.s3.eu-west-2.amazonaws.com'),
+		/** Minutes between composites in the bucket. */
+		cadence: num('RADAR_CADENCE_MIN', 15),
+		historyMinutes: num('RADAR_HISTORY_MIN', 120),
+		nowcastMinutes: num('RADAR_NOWCAST_MIN', 120),
+		/** Display raster bounds (west,south,east,north) and pixel size. */
+		bbox: list('RADAR_BBOX', ['-11.5', '49.3', '3.2', '61.3']).map(Number),
+		kmPerPixel: num('RADAR_KM_PER_PIXEL', 1.0)
 	}
 };
 

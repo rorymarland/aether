@@ -10,9 +10,13 @@
 	import Panel from '#lib/client/components/Panel.svelte';
 	import Timeline from '#lib/client/components/Timeline.svelte';
 	import Legend from '#lib/client/components/Legend.svelte';
+	import { RadarFrames, makeLut, RADAR_LEGEND, intensityWord, type RadarMeta } from '#lib/client/radar.ts';
 
-	type LayerId = 'temp' | 'precip' | 'windSpeed' | 'gust' | 'cloud' | 'pressure' | 'spread';
+	type LayerId = 'radar' | 'temp' | 'precip' | 'windSpeed' | 'gust' | 'cloud' | 'pressure' | 'spread';
+	type FieldLayer = Exclude<LayerId, 'radar'>;
+	type Kind = 'obs' | 'interp' | 'nowcast' | 'model';
 	const LAYERS: { id: LayerId; label: string }[] = [
+		{ id: 'radar', label: 'Radar' },
 		{ id: 'temp', label: 'Temperature' },
 		{ id: 'precip', label: 'Rain' },
 		{ id: 'windSpeed', label: 'Wind' },
@@ -43,7 +47,6 @@
 	let layer = $state<LayerId>('temp');
 	let showParticles = $state(true);
 	let showIsobars = $state(true);
-	let showRadar = $state(false);
 	let showStations = $state(true);
 
 	// ---------- data ----------
@@ -53,7 +56,25 @@
 	let fieldP: Field | null = null;
 	let timeIndex = $state(0);
 	let playing = $state(false);
-	let times = $derived(field?.times ?? []);
+	// ---------- radar ----------
+	const radar = new RadarFrames();
+	let radarMeta = $state<RadarMeta | null>(null);
+	let radarLoaded = $state(0); // bumps as frames arrive, to re-render
+	let radarCanvas: HTMLCanvasElement | null = null;
+	let lut = makeLut(false);
+
+	/** One timeline: radar frames (observed, interpolated, nowcast), then hourly model fields. */
+	const timeline = $derived.by((): { t: number; kind: Kind }[] => {
+		const model = (field?.times ?? []).map((t) => ({ t, kind: 'model' as Kind }));
+		if (layer !== 'radar' || !radarMeta?.available) return model;
+		const frames = radarMeta.frames.map((f) => ({ t: f.t, kind: f.kind as Kind }));
+		const end = frames[frames.length - 1]?.t ?? 0;
+		// Continue with the blended model rain for the next day once the nowcast runs out.
+		return [...frames, ...model.filter((m) => m.t > end && m.t <= end + 24 * 3600_000)];
+	});
+	let times = $derived(timeline.map((x) => x.t));
+	let kinds = $derived(timeline.map((x) => x.kind));
+	const currentKind = $derived(timeline[timeIndex]?.kind ?? 'model');
 	let gridMissing = $state(false);
 
 	let forecast = $state<PointForecast | null>(null);
@@ -64,7 +85,6 @@
 	let selectedTime = $state(Date.now());
 	let locations = $state<SavedLocation[]>([]);
 	let obs = $state<(Observation & { verified: boolean })[]>([]);
-	let radarInfo = $state<{ host: string; time: number; path: string } | null>(null);
 
 	let query = $state('');
 	let results = $state<{ name: string; lat: number; lon: number; admin?: string; country?: string }[]>([]);
@@ -136,10 +156,7 @@
 				before
 			);
 		}
-		if (!map.getSource('radar')) {
-			map.addSource('radar', { type: 'raster', tiles: [], tileSize: 256, maxzoom: 7, attribution: 'Radar © <a href="https://www.rainviewer.com/">RainViewer</a>' });
-			map.addLayer({ id: 'radar', type: 'raster', source: 'radar', layout: { visibility: 'none' }, paint: { 'raster-opacity': 0.8 } }, before);
-		}
+		ensureRadarSource();
 		if (!map.getSource('isobars')) {
 			map.addSource('isobars', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
 			map.addLayer(
@@ -193,7 +210,6 @@
 		drawField();
 		drawIsobars();
 		drawStations();
-		drawRadar();
 	}
 
 	function applyVisibility() {
@@ -203,7 +219,6 @@
 		vis('isobar-labels', showIsobars);
 		vis('stations', showStations);
 		vis('station-labels', showStations);
-		vis('radar', showRadar);
 		if (particles) {
 			if (showParticles && fieldU) particles.start();
 			else particles.stop();
@@ -211,12 +226,54 @@
 	}
 
 	// ---------- drawing ----------
+	function ensureRadarSource() {
+		if (!map || map.getSource('radar')) return;
+		const coords = radar.coords();
+		if (!coords) return;
+		radarCanvas ??= document.createElement('canvas');
+		map.addSource('radar', { type: 'canvas', canvas: radarCanvas, coordinates: coords, animate: false });
+		map.addLayer(
+			{ id: 'radar', type: 'raster', source: 'radar', layout: { visibility: 'none' }, paint: { 'raster-opacity': 0.9, 'raster-resampling': 'linear', 'raster-fade-duration': 0 } },
+			map.getLayer('coast-overlay') ? 'coast-overlay' : firstSymbolId()
+		);
+	}
+
+	/** Show the radar frame for the current timeline position (if it's a radar frame). */
+	function drawRadarFrame(): boolean {
+		if (!map || layer !== 'radar' || !radarMeta?.available) return false;
+		const entry = timeline[timeIndex];
+		const showRadarLayer = !!entry && entry.kind !== 'model';
+		if (map.getLayer('radar')) map.setLayoutProperty('radar', 'visibility', showRadarLayer ? 'visible' : 'none');
+		if (map.getLayer('field')) map.setLayoutProperty('field', 'visibility', showRadarLayer ? 'none' : 'visible');
+		if (!showRadarLayer || !radarCanvas) return showRadarLayer;
+		const data = radar.get(entry.t);
+		if (!data) {
+			radar.load(entry.t).then(() => radarLoaded++);
+			return true;
+		}
+		radar.draw(radarCanvas, data, lut);
+		const src = map.getSource('radar') as maplibregl.CanvasSource | undefined;
+		if (src) {
+			src.play();
+			requestAnimationFrame(() => src.pause());
+		}
+		return true;
+	}
+
 	function drawField() {
 		if (!map || !field) return;
 		const src = map.getSource('field') as ImageSource | undefined;
 		if (!src) return;
-		const stops = layer === 'cloud' && theme === 'dark' ? DARK_CLOUD : SCALES[layer].stops;
-		const ti = Math.min(timeIndex, field.times.length - 1);
+		if (layer === 'radar') {
+			if (drawRadarFrame() && currentKind !== 'model') return;
+		} else {
+			if (map.getLayer('radar')) map.setLayoutProperty('radar', 'visibility', 'none');
+			if (map.getLayer('field')) map.setLayoutProperty('field', 'visibility', 'visible');
+		}
+		const fl: FieldLayer = layer === 'radar' ? 'precip' : layer;
+		// In radar mode the model segment uses the radar palette, so the hand-over is seamless.
+		const stops = layer === 'radar' ? RADAR_LEGEND.stops : fl === 'cloud' && theme === 'dark' ? DARK_CLOUD : SCALES[fl].stops;
+		const ti = field.timeIndex(times[timeIndex] ?? Date.now());
 		const { url, coords } = renderField(field, ti, stops);
 		src.updateImage({ url, coordinates: coords });
 	}
@@ -248,20 +305,16 @@
 		});
 	}
 
-	function drawRadar() {
-		if (!map || !radarInfo) return;
-		const src = map.getSource('radar') as maplibregl.RasterTileSource | undefined;
-		src?.setTiles([`${radarInfo.host}${radarInfo.path}/256/{z}/{x}/{y}/2/1_1.png`]);
-	}
 
 	// ---------- loading ----------
 	async function loadLayer(id: LayerId) {
-		const f = await loadField(id);
+		const f = await loadField(id === 'radar' ? 'precip' : id);
 		gridMissing = !f;
 		if (!f) return;
 		const keepT = times[timeIndex];
 		field = f;
-		timeIndex = keepT ? f.timeIndex(keepT) : f.timeIndex(Date.now());
+		await Promise.resolve();
+		timeIndex = nearestIndex(keepT ?? Date.now());
 		if (map?.getSource('field')) drawField();
 	}
 
@@ -283,15 +336,25 @@
 		}
 	}
 
+	function nearestIndex(t: number): number {
+		let best = 0;
+		for (let i = 0; i < times.length; i++) if (Math.abs(times[i] - t) < Math.abs(times[best] - t)) best = i;
+		return best;
+	}
+
 	async function loadRadar() {
-		try {
-			const r = await (await fetch('/api/radar')).json();
-			const last = r?.radar?.past?.[r.radar.past.length - 1];
-			radarInfo = last ? { host: r.host, time: last.time * 1000, path: last.path } : null;
-			drawRadar();
-		} catch {
-			radarInfo = null;
-		}
+		const first = !radarMeta?.available;
+		const keepT = times[timeIndex];
+		const m = await radar.loadMeta();
+		radarMeta = m;
+		if (!m?.available) return;
+		ensureRadarSource();
+		const coords = radar.coords();
+		if (map?.getSource('radar') && coords) (map.getSource('radar') as maplibregl.CanvasSource).setCoordinates(coords);
+		// Keep the same wall-clock time selected across refreshes; start at "now" the first time.
+		await Promise.resolve();
+		if (layer === 'radar') timeIndex = nearestIndex(first || !keepT ? Date.now() : keepT);
+		radar.preload(Date.now(), () => radarLoaded++);
 	}
 
 	async function loadLocations() {
@@ -378,6 +441,7 @@
 		// redraw on time or layer change
 		void timeIndex;
 		void layer;
+		void radarLoaded;
 		drawField();
 		if (fieldU && particles) particles.setTime(fieldU.timeIndex(times[timeIndex] ?? Date.now()));
 		drawIsobars();
@@ -385,7 +449,6 @@
 	});
 	$effect(() => {
 		void showIsobars;
-		void showRadar;
 		void showStations;
 		void showParticles;
 		applyVisibility();
@@ -393,9 +456,10 @@
 	});
 	$effect(() => {
 		if (playing) {
+			// Radar frames are 5 minutes apart, so they play faster than hourly model frames.
 			playTimer = setInterval(() => {
 				timeIndex = (timeIndex + 1) % Math.max(1, times.length);
-			}, 450);
+			}, layer === 'radar' ? 170 : 450);
 		}
 		return () => {
 			if (playTimer) clearInterval(playTimer);
@@ -404,7 +468,7 @@
 
 	function selectFromPanel(t: number) {
 		selectedTime = t;
-		if (field) timeIndex = field.timeIndex(t);
+		timeIndex = nearestIndex(t);
 	}
 
 	function setLayer(id: LayerId) {
@@ -417,6 +481,8 @@
 		theme = t;
 		persist('theme', t);
 		document.documentElement.dataset.theme = t;
+		lut = makeLut(t === 'dark');
+		radarLoaded++;
 		particles?.setColour(t === 'dark' ? 'rgba(240,245,250,0.4)' : 'rgba(27,36,48,0.32)');
 		if (map) {
 			const style = await styleFor(t);
@@ -427,11 +493,11 @@
 	onMount(() => {
 		theme = (stored('theme', 'light') as 'light' | 'dark') ?? 'light';
 		document.documentElement.dataset.theme = theme;
+		lut = makeLut(theme === 'dark');
 		windUnit = stored('wind', 'kmh') as WindUnit;
-		layer = stored('layer', 'temp') as LayerId;
+		layer = stored('layer', 'radar') as LayerId;
 		showParticles = stored('particles', '1') === '1';
 		showIsobars = stored('isobars', '1') === '1';
-		showRadar = stored('radar', '0') === '1';
 		showStations = stored('stations', '1') === '1';
 
 		maplibregl.setWorkerUrl(workerUrl);
@@ -450,7 +516,7 @@
 				attributionControl: false
 			});
 			map = m;
-			m.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: 'Forecast data: Open-Meteo, MET Norway, Met Office, NOAA AWC' }), 'bottom-left');
+			m.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: 'Forecast data: Open-Meteo, MET Norway, Met Office, NOAA AWC. Radar: contains Met Office data © Crown copyright, CC BY-SA 4.0' }), 'bottom-left');
 			m.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
 			m.on('style.load', addOverlays);
 			particles = new WindParticles(mapEl, (x, y) => m.unproject([x, y]));
@@ -479,21 +545,28 @@
 				openPoint(e.lngLat.lat, e.lngLat.lng);
 			});
 			m.on('mousemove', (e) => {
+				if (layer === 'radar' && currentKind !== 'model') {
+					const d = radar.get(times[timeIndex]);
+					const r = d ? radar.rateAt(d, e.lngLat.lng, e.lngLat.lat) : NaN;
+					hoverReadout = Number.isNaN(r) ? null : { x: e.point.x, y: e.point.y, text: r < 0.05 ? 'Dry' : `${intensityWord(r)}, ${r.toFixed(r < 10 ? 1 : 0)} mm/h` };
+					return;
+				}
 				if (!field) return;
-				const v = field.sample(e.lngLat.lng, e.lngLat.lat, Math.min(timeIndex, field.times.length - 1));
+				const v = field.sample(e.lngLat.lng, e.lngLat.lat, field.timeIndex(times[timeIndex] ?? Date.now()));
 				if (Number.isNaN(v)) {
 					hoverReadout = null;
 					return;
 				}
-				const s = SCALES[layer];
+				const fl: FieldLayer = layer === 'radar' ? 'precip' : layer;
+				const s = SCALES[fl];
 				const text =
-					layer === 'windSpeed' || layer === 'gust'
+					fl === 'windSpeed' || fl === 'gust'
 						? `${wind(v, windUnit)} ${WIND_UNITS[windUnit].label}`
-						: layer === 'precip'
-							? `${v.toFixed(1)} mm/h`
-							: layer === 'temp'
+						: fl === 'precip'
+							? `${v.toFixed(1)} mm/h${layer === 'radar' ? ' (model)' : ''}`
+							: fl === 'temp'
 								? `${temp(v, 1)}°C`
-								: `${layer === 'spread' ? '±' : ''}${v.toFixed(layer === 'spread' ? 1 : 0)} ${s.unit}`;
+								: `${fl === 'spread' ? '±' : ''}${v.toFixed(fl === 'spread' ? 1 : 0)} ${s.unit}`;
 				hoverReadout = { x: e.point.x, y: e.point.y, text };
 			});
 			m.on('mouseout', () => (hoverReadout = null));
@@ -514,9 +587,12 @@
 			loadLayer(layer);
 			loadSupport();
 			loadObs();
-			loadRadar();
 		}, 15 * 60_000);
-		return () => clearInterval(refresh);
+		const radarRefresh = setInterval(loadRadar, 3 * 60_000);
+		return () => {
+			clearInterval(refresh);
+			clearInterval(radarRefresh);
+		};
 	});
 
 	onDestroy(() => {
@@ -524,7 +600,22 @@
 		map?.remove();
 	});
 
-	const legendScale = $derived(layer === 'cloud' && theme === 'dark' ? { ...SCALES.cloud, stops: DARK_CLOUD } : SCALES[layer]);
+	const legendScale = $derived(
+		layer === 'radar'
+			? { label: currentKind === 'model' ? 'Rain (model blend)' : 'Rain rate', unit: 'mm/h', legend: RADAR_LEGEND.ticks, stops: RADAR_LEGEND.stops }
+			: layer === 'cloud' && theme === 'dark'
+				? { ...SCALES.cloud, stops: DARK_CLOUD }
+				: SCALES[layer]
+	);
+	const frameCaption = $derived.by(() => {
+		if (layer !== 'radar' || !radarMeta?.available) return undefined;
+		const e = timeline[timeIndex];
+		if (!e) return undefined;
+		if (e.kind === 'obs') return 'Radar, observed';
+		if (e.kind === 'interp') return 'Radar, between scans';
+		if (e.kind === 'nowcast') return `Nowcast +${Math.round((e.t - (radarMeta.latestObservation ?? e.t)) / 60000)} min`;
+		return 'Model forecast';
+	});
 	const windConv = $derived((v: number) => v * WIND_UNITS[windUnit].f);
 	const isSaved = $derived(!!forecast && locations.some((l) => Math.abs(l.lat - forecast!.lat) < 0.01 && Math.abs(l.lon - forecast!.lon) < 0.01));
 </script>
@@ -581,8 +672,10 @@
 		{#if field}
 			<Legend scale={legendScale} unit={layer === 'windSpeed' || layer === 'gust' ? WIND_UNITS[windUnit].label : legendScale.unit} convert={layer === 'windSpeed' || layer === 'gust' ? windConv : undefined} />
 		{/if}
-		{#if showRadar && radarInfo}
-			<p class="radar-note">Radar shows the latest observed frame, {fmtHour.format(radarInfo.time)}</p>
+		{#if layer === 'radar' && radarMeta && !radarMeta.available}
+			<p class="radar-note">Radar is loading. The first composites arrive within a few minutes of start-up.</p>
+		{:else if layer === 'radar' && radarMeta?.latestObservation && Date.now() - radarMeta.latestObservation > 45 * 60_000}
+			<p class="radar-note">Latest radar is from {fmtHour.format(radarMeta.latestObservation)}; the Met Office feed may be delayed.</p>
 		{/if}
 	</div>
 
@@ -592,11 +685,10 @@
 				<button role="radio" aria-checked={layer === l.id} class:active={layer === l.id} onclick={() => setLayer(l.id)}>{l.label}</button>
 			{/each}
 		</div>
-		<Timeline {times} index={timeIndex} onindex={(i) => (timeIndex = i)} {playing} onplay={(p) => (playing = p)} />
+		<Timeline {times} {kinds} caption={frameCaption} index={timeIndex} onindex={(i) => (timeIndex = i)} {playing} onplay={(p) => (playing = p)} />
 		<div class="toggles" role="group" aria-label="Overlays">
 			<label><input type="checkbox" bind:checked={showParticles} onchange={() => persist('particles', showParticles ? '1' : '0')} />Wind flow</label>
 			<label><input type="checkbox" bind:checked={showIsobars} onchange={() => persist('isobars', showIsobars ? '1' : '0')} />Isobars</label>
-			<label><input type="checkbox" bind:checked={showRadar} onchange={() => persist('radar', showRadar ? '1' : '0')} disabled={!radarInfo} />Radar</label>
 			<label><input type="checkbox" bind:checked={showStations} onchange={() => persist('stations', showStations ? '1' : '0')} />Stations</label>
 		</div>
 	</footer>

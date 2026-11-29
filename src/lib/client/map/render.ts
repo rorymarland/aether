@@ -26,7 +26,7 @@ export function renderField(field: Field, ti: number, stops: Scale['stops'], wid
 	// Precompute a colour lookup so the per-pixel loop is cheap.
 	const lo = stops[0][0];
 	const hi = stops[stops.length - 1][0];
-	const N = 512;
+	const N = 4096;
 	const lut = new Uint8ClampedArray(N * 4);
 	for (let i = 0; i < N; i++) {
 		const c = colourAt(stops, lo + ((hi - lo) * i) / (N - 1));

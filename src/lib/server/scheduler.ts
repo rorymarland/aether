@@ -2,6 +2,7 @@
 // overlap with the next one.
 import { config } from './config.ts';
 import { buildGrid, getGrid } from './grid.ts';
+import { refreshRadar } from './radar/index.ts';
 import { getPoint, getWarnings } from './point.ts';
 import { collectObs, errorCount, log, prune, recomputeSkill, runVerification, savedLocations, scorePending } from './verify.ts';
 
@@ -43,6 +44,8 @@ export function startScheduler() {
 		scorePending();
 	});
 	every('warnings', 30, () => getWarnings());
+	// Composites land every 15 min; poll every 3 so new frames appear promptly.
+	if (config.radar.enabled) every('radar', 3, () => refreshRadar(), 3_000);
 	// If there's no cached grid at all, build one straight away; otherwise wait a little.
 	every('grid', config.grid.refreshMinutes, () => buildGrid(), getGrid('temp') ? 2 * MIN : 5_000);
 	every('saved locations', config.point.refreshMinutes, () => refreshSavedLocations(), 15_000);

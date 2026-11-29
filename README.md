@@ -17,6 +17,17 @@ For every hour and variable:
 5. **Blend.** The weighted pool is treated as a Gaussian mixture (Bayesian Model Averaging style), giving a mean plus 10/25/50/75/90th percentiles. Rain and cloud use weighted empirical quantiles. Ensembles widen the distribution without swamping the mean.
 6. **Derive.** Rain probability is the weighted wet fraction of the pool. The weather icon is derived from the blended numbers, so it never contradicts them.
 
+## Radar and the next two hours
+
+The **Radar** layer is built from the Met Office's own 1 km UK rain-rate composite, published as open data on AWS every 15 minutes. These are real rain rates in mm/h, not coloured map tiles, so Aether can do maths on them:
+
+- **Motion.** Consecutive scans are compared block by block (64 km blocks, ±40 km search, sub-kilometre refinement) to estimate how the rain is moving. The vectors are cleaned, gap-filled and smoothed into a motion field.
+- **Smooth history.** Frames between scans are motion-interpolated every 5 minutes, so showers glide across the map instead of blinking.
+- **Nowcast.** Every pixel traces its trajectory back through the motion field and takes the rain it finds there: semi-Lagrangian extrapolation, the same core as pySTEPS and the Met Office's STEPS. Small-scale detail is progressively smoothed with lead time because it's the least predictable part.
+- **Probabilities.** For a point, nine perturbed motions (speed ±20%, direction ±15°) are sampled over a neighbourhood that widens with lead time. That gives a chance of rain every 5 minutes, which is what the "next two hours" card in the panel shows, Dark Sky style.
+
+The timeline runs from two hours ago, through now, to the end of the nowcast, then continues with the blended model rain for the next day. The rail is coloured by source: observed, nowcast and model. Radar extrapolation can't create new showers, only move existing ones, so trust it most in the first hour.
+
 The **Accuracy** tab shows mean absolute error by source and lead day, with Aether ranked against every model. If the blend ever stops winning, you'll see it.
 
 An honest caveat: beating any *raw* model is the expected outcome. Beating the Met Office's own post-processed site forecast is a much higher bar, which is why it's included as a source and scored alongside everything else.
@@ -31,7 +42,7 @@ An honest caveat: beating any *raw* model is the expected outcome. Beating the M
 | Met Office DataHub land observations | Hourly obs, ~150 UK sites | Free key | Optional extra ground truth |
 | [NOAA Aviation Weather Center](https://aviationweather.gov/data/api/) | METAR observations | None | Default verification truth |
 | Met Office warnings RSS | National Severe Weather Warnings | None | Shown in the panel |
-| [RainViewer](https://www.rainviewer.com/api.html) | Radar mosaic (latest frame) | None | Personal use; zoom ≤ 7 since 2026 |
+| [Met Office UK radar](https://registry.opendata.aws/met-office-uk-radar-observations/) (AWS Open Data) | 1 km rain-rate composite every 15 min | None | CC BY-SA 4.0. Drives the radar layer and nowcast |
 | [OpenFreeMap](https://openfreemap.org/) | Basemap | None | Falls back to a bundled Natural Earth coastline |
 
 Models currently requested: Met Office UKV and Global, ECMWF IFS and AIFS, DWD ICON-D2/EU/Global, KNMI and DMI HARMONIE, Météo-France ARPEGE and AROME HD, NOAA GFS, GraphCast, CMC GEM, JMA GSM, BOM ACCESS-G, CMA GRAPES. Models outside their domain for a point are dropped automatically, and any model id Open-Meteo retires is skipped rather than breaking the request.
@@ -88,6 +99,8 @@ The **Sources** tab shows today's estimated API usage against these budgets and 
 | `GET /api/status` | Source health, API usage, counts |
 | `GET/POST/DELETE /api/locations` | Saved locations |
 | `GET /api/warnings` | Active Met Office warnings |
+| `GET /api/radar` | Radar timeline (observed, interpolated, nowcast frames) and motion |
+| `GET /api/radar/point?lat=&lon=` | Rain history and 5-minute probabilistic nowcast for a point |
 
 Handy for Home Assistant: a REST sensor on `/api/point` for your home gives you the blended temperature and rain probability.
 
@@ -100,8 +113,8 @@ npm test                      # blending, skill and parser tests
 npm run check                 # type check
 ```
 
-Stack: SvelteKit 3 + TypeScript, better-sqlite3, MapLibre GL, d3-contour. Server code is in `src/lib/server` (sources, verification, blender, scheduler); the map and panel are in `src/lib/client` and `src/routes`.
+Stack: SvelteKit 3 + TypeScript, better-sqlite3, h5wasm, proj4, MapLibre GL, d3-contour. Server code is in `src/lib/server` (sources, verification, blender, scheduler); the map and panel are in `src/lib/client` and `src/routes`.
 
 ## Licence and attribution
 
-Source code: [PolyForm Noncommercial 1.0.0](LICENSE). Weather data remains under its providers' terms: Open-Meteo and MET Norway data are CC BY 4.0; Met Office data under the DataHub terms; radar from RainViewer for personal use; basemap © OpenFreeMap, © OpenStreetMap contributors; coastline from Natural Earth (public domain).
+Source code: [PolyForm Noncommercial 1.0.0](LICENSE). Weather data remains under its providers' terms: Open-Meteo and MET Norway data are CC BY 4.0; Met Office data under the DataHub terms; radar contains Met Office data © Crown copyright, CC BY-SA 4.0 (Aether's derived radar frames are under the same licence); basemap © OpenFreeMap, © OpenStreetMap contributors; coastline from Natural Earth (public domain).

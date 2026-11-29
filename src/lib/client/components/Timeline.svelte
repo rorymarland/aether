@@ -1,21 +1,65 @@
 <script lang="ts">
 	import { fmtDay, fmtDayTime, fmtHour } from '../scales.ts';
 
+	type Kind = 'obs' | 'interp' | 'nowcast' | 'model';
 	let {
 		times,
 		index,
 		onindex,
 		playing,
-		onplay
-	}: { times: number[]; index: number; onindex: (i: number) => void; playing: boolean; onplay: (p: boolean) => void } = $props();
+		onplay,
+		kinds,
+		caption
+	}: {
+		times: number[];
+		index: number;
+		onindex: (i: number) => void;
+		playing: boolean;
+		onplay: (p: boolean) => void;
+		/** Optional per-frame source, used to colour the rail (observed / nowcast / model). */
+		kinds?: Kind[];
+		caption?: string;
+	} = $props();
 
-	const dayStarts = $derived(
-		times
-			.map((t, i) => ({ t, i, h: Number(fmtHour.format(t).slice(0, 2)) }))
-			.filter((x) => x.h === 0 || x.i === 0)
-	);
+	let trackWidth = $state(600);
 	const pct = (i: number) => (times.length > 1 ? (i / (times.length - 1)) * 100 : 0);
-	const nowI = $derived(times.findIndex((t) => t > Date.now()) - 1);
+	// Fractional position of "now" between frames.
+	const nowPos = $derived.by(() => {
+		const now = Date.now();
+		const i = times.findIndex((t) => t > now);
+		if (i <= 0) return i === 0 ? 0 : -1;
+		return i - 1 + (now - times[i - 1]) / (times[i] - times[i - 1]);
+	});
+	// Hour and day labels, thinned so they never collide.
+	const ticks = $derived.by(() => {
+		const out: { i: number; label: string; day: boolean }[] = [];
+		let last = -Infinity;
+		times.forEach((t, i) => {
+			const hm = fmtHour.format(t);
+			if (!hm.endsWith(':00')) return;
+			const day = hm === '00:00';
+			const x = (pct(i) / 100) * trackWidth;
+			if (x - last < (day ? 30 : 44)) return;
+			last = x;
+			out.push({ i, label: day ? fmtDay.format(t + 12 * 3600000) : hm.slice(0, 2), day });
+		});
+		return out;
+	});
+	const COLOURS: Record<Kind, string> = { obs: 'var(--ink-2)', interp: 'var(--ink-2)', nowcast: 'var(--accent)', model: 'var(--rule-strong)' };
+	const rail = $derived.by(() => {
+		if (!kinds || kinds.length !== times.length || times.length < 2) return '';
+		const stops: string[] = [];
+		let start = 0;
+		for (let i = 1; i <= kinds.length; i++) {
+			if (i === kinds.length || COLOURS[kinds[i]] !== COLOURS[kinds[start]]) {
+				const a = pct(start);
+				const b = pct(Math.min(i, kinds.length - 1));
+				stops.push(`${COLOURS[kinds[start]]} ${a}% ${b}%`);
+				start = i;
+			}
+		}
+		return `linear-gradient(90deg, ${stops.join(', ')})`;
+	});
 
 	function key(e: KeyboardEvent) {
 		if (e.key === 'ArrowRight') onindex(Math.min(times.length - 1, index + (e.shiftKey ? 6 : 1)));
@@ -45,11 +89,13 @@
 		{#if times.length}
 			<span class="day">{fmtDayTime.format(times[index]).split(' ')[0]}</span>
 			<span class="hr">{fmtHour.format(times[index])}</span>
+			{#if caption}<span class="cap">{caption}</span>{/if}
 		{/if}
 	</div>
 	<div
 		class="track"
 		bind:this={track}
+		bind:clientWidth={trackWidth}
 		role="slider"
 		tabindex="0"
 		aria-label="Forecast time"
@@ -61,12 +107,12 @@
 		onpointerdown={pointer}
 		onpointermove={pointer}
 	>
-		<div class="rail"></div>
-		{#each dayStarts as d (d.t)}
-			<span class="tick" style="left:{pct(d.i)}%"><span>{fmtDay.format(d.t + 12 * 3600000)}</span></span>
+		<div class="rail" style={rail ? `background:${rail}` : ''}></div>
+		{#each ticks as tk (tk.i)}
+			<span class="tick" class:day={tk.day} style="left:{pct(tk.i)}%"><span>{tk.label}</span></span>
 		{/each}
-		{#if nowI >= 0}<span class="now" style="left:{pct(nowI)}%" title="Now"></span>{/if}
-		<span class="fill" style="width:{pct(index)}%"></span>
+		{#if nowPos >= 0}<span class="now" style="left:{(nowPos / Math.max(1, times.length - 1)) * 100}%" title="Now"></span>{/if}
+		{#if !rail}<span class="fill" style="width:{pct(index)}%"></span>{/if}
 		<span class="thumb" style="left:{pct(index)}%"></span>
 	</div>
 </div>
@@ -93,7 +139,7 @@
 	}
 	.when {
 		flex: none;
-		width: 74px;
+		width: 84px;
 		display: flex;
 		flex-direction: column;
 		line-height: 1.1;
@@ -101,6 +147,11 @@
 	.day {
 		font-size: 0.78rem;
 		color: var(--ink-2);
+	}
+	.cap {
+		font-size: 0.72rem;
+		color: var(--accent);
+		white-space: nowrap;
 	}
 	.hr {
 		font-size: 1.15rem;
@@ -138,10 +189,20 @@
 		height: 12px;
 		background: var(--rule-strong);
 	}
+	.tick {
+		height: 8px;
+		top: 8px;
+	}
+	.tick.day {
+		height: 12px;
+		top: 6px;
+		background: var(--ink-3);
+	}
 	.tick span {
 		position: absolute;
-		top: 14px;
-		left: 4px;
+		top: 12px;
+		left: 0;
+		transform: translateX(-50%);
 		font-size: 0.72rem;
 		color: var(--ink-3);
 		white-space: nowrap;

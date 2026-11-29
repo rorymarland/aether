@@ -78,8 +78,11 @@
 	<p class="lede">
 		Weather data from <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo</a> (CC BY 4.0) and the national
 		services behind it, <a href="https://api.met.no/" target="_blank" rel="noreferrer">MET Norway</a> (CC BY 4.0), the
-		<a href="https://www.metoffice.gov.uk/" target="_blank" rel="noreferrer">Met Office</a>, NOAA Aviation Weather Center METARs, and
-		radar from <a href="https://www.rainviewer.com/" target="_blank" rel="noreferrer">RainViewer</a>. Map ©
+		<a href="https://www.metoffice.gov.uk/" target="_blank" rel="noreferrer">Met Office</a>, NOAA Aviation Weather Center METARs. Radar
+		contains Met Office data © Crown copyright, from the
+		<a href="https://registry.opendata.aws/met-office-uk-radar-observations/" target="_blank" rel="noreferrer">Registry of Open Data on AWS</a>,
+		licensed <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noreferrer">CC BY-SA 4.0</a>; Aether's
+		interpolated and nowcast frames are derived from it under the same licence. Map ©
 		<a href="https://openfreemap.org/" target="_blank" rel="noreferrer">OpenFreeMap</a>, © OpenStreetMap contributors.
 	</p>
 {/if}

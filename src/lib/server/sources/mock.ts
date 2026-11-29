@@ -101,7 +101,12 @@ export function truth(lat: number, lon: number, t: number): State {
 
 	// Frontal band curling around the low, plus scattered showers in the cold air.
 	const band = Math.exp(-((r - 5.5) ** 2) / 3) * Math.max(0, Math.cos(ang - 0.3));
-	const showers = Math.max(0, hash('sh', Math.round(lat * 4), Math.round(lon * 4), Math.floor(t / (3 * HOUR))) - 0.82) * 6 * (r > 6 ? 1 : 0.2);
+	// Showers drift with a WSW steering flow (~45 km/h) and slowly grow and decay.
+	const th = t / HOUR;
+	const sx = (lon - 0.62 * th) * 3.1;
+	const sy = (lat - 0.12 * th) * 5.3;
+	const cell = Math.sin(sx) * Math.sin(sy) + 0.6 * Math.sin(sx * 1.7 + 0.8 + th * 0.15) * Math.sin(sy * 1.9 - 0.4) + 0.35 * Math.sin(sx * 3.3 - th * 0.2) * Math.sin(sy * 2.9 + 1.1);
+	const showers = Math.max(0, cell - 0.95) * 5 * (r > 6 ? 1 : 0.25);
 	const precip = Math.max(0, 3.2 * band + showers - 0.15);
 
 	const cloudLow = Math.min(100, 100 * (band * 1.1 + 0.25 * Math.exp(-(r * r) / 200) + showers * 0.2));

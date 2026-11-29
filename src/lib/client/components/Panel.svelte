@@ -7,6 +7,7 @@
 	import ModelsTab from './ModelsTab.svelte';
 	import AccuracyTab from './AccuracyTab.svelte';
 	import SourcesTab from './SourcesTab.svelte';
+	import NowcastCard from './NowcastCard.svelte';
 
 	let {
 		forecast,
@@ -153,6 +154,8 @@
 					</p>
 				</section>
 			{/if}
+
+			<NowcastCard lat={forecast.lat} lon={forecast.lon} {onselect} />
 
 			{#if forecast.warnings?.length}
 				<section class="warnings">
