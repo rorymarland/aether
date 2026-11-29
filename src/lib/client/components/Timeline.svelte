@@ -30,18 +30,21 @@
 		if (i <= 0) return i === 0 ? 0 : -1;
 		return i - 1 + (now - times[i - 1]) / (times[i] - times[i - 1]);
 	});
-	// Hour and day labels, thinned so they never collide.
+	// Day labels first (always shown), then hour labels where there's room between them.
 	const ticks = $derived.by(() => {
 		const out: { i: number; label: string; day: boolean }[] = [];
-		let last = -Infinity;
+		const xs = (i: number) => (pct(i) / 100) * trackWidth;
+		times.forEach((t, i) => {
+			if (fmtHour.format(t) === '00:00') out.push({ i, label: fmtDay.format(t + 12 * 3600000), day: true });
+		});
+		const taken = out.map((d) => xs(d.i));
 		times.forEach((t, i) => {
 			const hm = fmtHour.format(t);
-			if (!hm.endsWith(':00')) return;
-			const day = hm === '00:00';
-			const x = (pct(i) / 100) * trackWidth;
-			if (x - last < (day ? 30 : 44)) return;
-			last = x;
-			out.push({ i, label: day ? fmtDay.format(t + 12 * 3600000) : hm.slice(0, 2), day });
+			if (!hm.endsWith(':00') || hm === '00:00') return;
+			const x = xs(i);
+			if (taken.some((p) => Math.abs(p - x) < 40)) return;
+			taken.push(x);
+			out.push({ i, label: hm.slice(0, 2), day: false });
 		});
 		return out;
 	});

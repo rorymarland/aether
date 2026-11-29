@@ -74,10 +74,11 @@ export async function buildGrid(): Promise<void> {
 		const missing = series.filter((s) => !s || s.length === 0).length;
 		if (missing > 0) {
 			log(`grid: ${missing} of ${pts.length} points came back empty`);
-			// Keep a complete older grid rather than replace it with a partial one, and retry soon.
+			// Retry soon, and only replace the current grid if this one is at least as complete.
 			if (missing / pts.length > 0.02) {
 				setTimeout(() => buildGrid().catch(() => {}), 10 * 60_000).unref?.();
-				if (getGrid('temp')) {
+				const prev = getGrid('temp');
+				if (prev && gridMissing(prev) <= missing) {
 					markSource('grid', 'Map grid', false, `${missing} of ${pts.length} points failed; kept the previous grid, retrying in 10 min`);
 					return;
 				}
@@ -172,6 +173,15 @@ export async function buildGrid(): Promise<void> {
 		log(`grid: ${N} points, ${usedModels.size} models, ${nT} hours in ${Date.now() - t0} ms`);
 	})().finally(() => (building = null));
 	return building;
+}
+
+/** Number of grid points with no data in the first time step. */
+export function gridMissing(p: GridPayload): number {
+	const buf = Buffer.from(p.data, 'base64');
+	const n = p.nx * p.ny;
+	let c = 0;
+	for (let i = 0; i < n && i * 2 + 1 < buf.length; i++) if (buf.readInt16LE(i * 2) === -32768) c++;
+	return c;
 }
 
 export function getGrid(v: GridVar): GridPayload | null {

@@ -307,11 +307,11 @@
 
 
 	// ---------- loading ----------
-	async function loadLayer(id: LayerId) {
+	async function loadLayer(id: LayerId, at?: number) {
+		const keepT = at ?? times[timeIndex];
 		const f = await loadField(id === 'radar' ? 'precip' : id);
 		gridMissing = !f;
 		if (!f) return;
-		const keepT = times[timeIndex];
 		field = f;
 		await Promise.resolve();
 		timeIndex = nearestIndex(keepT ?? Date.now());
@@ -471,10 +471,12 @@
 		timeIndex = nearestIndex(t);
 	}
 
-	function setLayer(id: LayerId) {
+	async function setLayer(id: LayerId) {
+		// Remember the wall-clock time before the timeline changes shape underneath us.
+		const keepT = times[timeIndex] ?? Date.now();
 		layer = id;
 		persist('layer', id);
-		loadLayer(id);
+		await loadLayer(id, keepT);
 	}
 
 	async function setTheme(t: 'light' | 'dark') {

@@ -52,7 +52,7 @@ export const config = {
 		north: bbox[3],
 		step: num('AETHER_GRID_STEP', 0.5),
 		hours: num('AETHER_GRID_HOURS', 72),
-		models: list('AETHER_GRID_MODELS', ['ukmo_global_deterministic_10km', 'ecmwf_ifs025', 'icon_global']),
+		models: list('AETHER_GRID_MODELS', ['ukmo_global_deterministic_10km', 'ecmwf_ifs025']),
 		refreshMinutes: num('AETHER_GRID_REFRESH_MIN', 360)
 	},
 
@@ -75,8 +75,8 @@ export const config = {
 	verify: {
 		/** Explicit ICAO list; if empty, the nearest N METAR stations to saved locations are used. */
 		icao: list('AETHER_VERIFY_ICAO', []),
-		stations: num('AETHER_VERIFY_STATIONS', 8),
-		refreshMinutes: num('AETHER_VERIFY_REFRESH_MIN', 180),
+		stations: num('AETHER_VERIFY_STATIONS', 6),
+		refreshMinutes: num('AETHER_VERIFY_REFRESH_MIN', 360),
 		bootstrapDays: num('AETHER_VERIFY_BOOTSTRAP_DAYS', 10),
 		/** Half-life of error memory, days. */
 		halfLifeDays: num('AETHER_SKILL_HALFLIFE_DAYS', 10),

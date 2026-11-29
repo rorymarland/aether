@@ -1,7 +1,7 @@
 // Background jobs. Each job reschedules itself after it finishes, so a slow run can never
 // overlap with the next one.
 import { config } from './config.ts';
-import { buildGrid, getGrid } from './grid.ts';
+import { buildGrid, getGrid, gridMissing } from './grid.ts';
 import { refreshRadar } from './radar/index.ts';
 import { getPoint, getWarnings } from './point.ts';
 import { collectObs, errorCount, log, prune, recomputeSkill, runVerification, savedLocations, scorePending } from './verify.ts';
@@ -47,7 +47,11 @@ export function startScheduler() {
 	// Composites land every 15 min; poll every 3 so new frames appear promptly.
 	if (config.radar.enabled) every('radar', 3, () => refreshRadar(), 3_000);
 	// If there's no cached grid at all, build one straight away; otherwise wait a little.
-	every('grid', config.grid.refreshMinutes, () => buildGrid(), getGrid('temp') ? 2 * MIN : 5_000);
+	// A restart shouldn't cost a full grid rebuild: if the cached grid is complete and fresh,
+	// wait until it's due.
+	const cached = getGrid('temp');
+	const due = cached && gridMissing(cached) === 0 ? cached.generatedAt + config.grid.refreshMinutes * MIN - Date.now() : 0;
+	every('grid', config.grid.refreshMinutes, () => buildGrid(), Math.max(5_000, due));
 	every('saved locations', config.point.refreshMinutes, () => refreshSavedLocations(), 15_000);
 	every('verification', config.verify.refreshMinutes, async () => {
 		await runVerification();

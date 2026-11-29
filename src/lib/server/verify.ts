@@ -269,7 +269,8 @@ export async function runVerification() {
 	}
 	// Bootstrap: on first run, pull METAR history so the previous-runs scores have something to match.
 	const first = errorCount() < 500;
-	const pastDays = first ? config.verify.bootstrapDays : 2;
+	// Runs are 6 h apart, so the last day of archived forecasts covers the gap with overlap.
+	const pastDays = first ? config.verify.bootstrapDays : 1;
 	if (first) {
 		const hist = await src.metarHistory(stations.map((s) => s.id), Math.min(pastDays * 24, 360));
 		storeObs(hist);
