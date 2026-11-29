@@ -52,6 +52,8 @@ Open `http://<nas>:3080`. The first start takes a minute or two: Aether builds t
 
 To update: `docker compose pull && docker compose up -d`.
 
+The container starts as root only long enough to make `./data` writable, then runs as `PUID:PGID` (default `1000:1000`). Set those in `.env` if your share is owned by a different user.
+
 Put it behind your reverse proxy as usual; it's a plain HTTP app on port 3000 inside the container.
 
 ### Mock mode

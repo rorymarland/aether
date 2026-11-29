@@ -94,7 +94,15 @@ export function db(): Database.Database {
 	if (_db) return _db;
 	fs.mkdirSync(config.dataDir, { recursive: true });
 	const file = path.join(config.dataDir, config.mock ? 'aether-mock.db' : 'aether.db');
-	_db = new Database(file);
+	try {
+		_db = new Database(file);
+	} catch (e) {
+		const uid = typeof process.getuid === 'function' ? process.getuid() : '?';
+		throw new Error(
+			`Cannot open ${file} (${(e as Error).message}). The data directory must be writable by uid ${uid}. ` +
+				`With Docker, set PUID/PGID to the owner of the mounted folder, or chown it to ${uid}.`
+		);
+	}
 	_db.pragma('journal_mode = WAL');
 	_db.pragma('synchronous = NORMAL');
 	_db.pragma('foreign_keys = ON');
