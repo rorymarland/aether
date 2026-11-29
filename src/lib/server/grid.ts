@@ -1,0 +1,169 @@
+// Map fields: a regular lat/lon grid of blended forecasts for the configured region.
+//
+// Each grid point gets a few strong global models (configurable), blended with the same
+// verified weights and biases as point forecasts. Wind is blended as u/v vectors so directions
+// average correctly. A "spread" field (weighted std-dev of temperature across models) shows
+// where the models disagree, which is often the most useful layer of all.
+import { config } from './config.ts';
+import { kvGet, kvSet, markSource } from './db.ts';
+import * as src from './sources/index.ts';
+import { budgetLeft, GRID_VARS } from './sources/openmeteo.ts';
+import { modelSkill } from './blend/skill.ts';
+import { modelInfo } from '#lib/shared/models.ts';
+import type { GridMeta, GridPayload, GridVar, Series } from '#lib/shared/types.ts';
+import { log } from './verify.ts';
+
+const HOUR = 3600_000;
+const DAY = 24 * HOUR;
+
+export const GRID_OUT: GridVar[] = ['temp', 'precip', 'windSpeed', 'gust', 'cloud', 'pressure', 'windU', 'windV', 'spread'];
+
+const ENC: Record<GridVar, { scale: number; offset: number }> = {
+	temp: { scale: 0.01, offset: 0 },
+	precip: { scale: 0.005, offset: 0 },
+	windSpeed: { scale: 0.01, offset: 0 },
+	gust: { scale: 0.01, offset: 0 },
+	cloud: { scale: 0.01, offset: 0 },
+	pressure: { scale: 0.01, offset: 1000 },
+	windU: { scale: 0.01, offset: 0 },
+	windV: { scale: 0.01, offset: 0 },
+	spread: { scale: 0.01, offset: 0 }
+};
+
+let memo: Map<GridVar, GridPayload> | null = null;
+let building: Promise<void> | null = null;
+
+export function gridPoints() {
+	const g = config.grid;
+	const nx = Math.round((g.east - g.west) / g.step) + 1;
+	const ny = Math.round((g.north - g.south) / g.step) + 1;
+	const pts: { lat: number; lon: number }[] = [];
+	for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) pts.push({ lat: g.south + y * g.step, lon: g.west + x * g.step });
+	return { nx, ny, pts };
+}
+
+export function estimateGridCost(): number {
+	const { pts } = gridPoints();
+	const days = Math.ceil(config.grid.hours / 24) + 1;
+	return pts.length * Math.max(1, (GRID_VARS.length * config.grid.models.length) / 10) * Math.max(1, days / 14);
+}
+
+function encode(values: Float32Array, v: GridVar): string {
+	const { scale, offset } = ENC[v];
+	const out = new Int16Array(values.length);
+	for (let i = 0; i < values.length; i++) {
+		const x = values[i];
+		out[i] = Number.isFinite(x) ? Math.max(-32767, Math.min(32767, Math.round((x - offset) / scale))) : -32768;
+	}
+	return Buffer.from(out.buffer).toString('base64');
+}
+
+export async function buildGrid(): Promise<void> {
+	if (building) return building;
+	building = (async () => {
+		const cost = estimateGridCost();
+		if (!config.mock && budgetLeft() < cost) {
+			markSource('grid', 'Map grid', false, `skipped: estimated ${Math.round(cost)} calls exceeds remaining Open-Meteo budget`);
+			log('grid: skipped, over budget');
+			return;
+		}
+		const t0 = Date.now();
+		const { nx, ny, pts } = gridPoints();
+		const models = config.grid.models;
+		const series = await src.grid(pts, models, GRID_VARS, config.grid.hours);
+		const now = Date.now();
+		const start = Math.floor(now / HOUR) * HOUR;
+		const times: number[] = [];
+		for (let t = start; t < start + config.grid.hours * HOUR; t += HOUR) times.push(t);
+
+		const nT = times.length;
+		const N = nx * ny;
+		const fields = new Map<GridVar, Float32Array>(GRID_OUT.map((v) => [v, new Float32Array(nT * N).fill(NaN)]));
+		const usedModels = new Set<string>();
+
+		for (let p = 0; p < N; p++) {
+			const ss: Series[] = series[p] ?? [];
+			const idx = ss.map((s) => new Map(s.times.map((t, i) => [t, i])));
+			for (const s of ss) usedModels.add(s.model);
+			const fam = new Map<string, number>();
+			for (const s of ss) fam.set(modelInfo(s.model).family, (fam.get(modelInfo(s.model).family) ?? 0) + 1);
+			for (let ti = 0; ti < nT; ti++) {
+				const t = times[ti];
+				const lead = Math.max(0, Math.floor((t - now) / DAY));
+				const acc: Record<string, { s: number; w: number; s2?: number }> = {};
+				const add = (k: string, x: number, w: number) => {
+					const a = (acc[k] ??= { s: 0, w: 0, s2: 0 });
+					a.s += x * w;
+					a.w += w;
+					a.s2! += x * x * w;
+				};
+				for (let m = 0; m < ss.length; m++) {
+					const i = idx[m].get(t);
+					if (i === undefined) continue;
+					const s = ss[m];
+					const fw = 1 / Math.sqrt(fam.get(modelInfo(s.model).family) ?? 1);
+					const val = (k: keyof Series['values']) => {
+						const x = s.values[k]?.[i];
+						return x === null || x === undefined ? null : x;
+					};
+					for (const v of ['temp', 'precip', 'windSpeed', 'gust', 'cloud', 'pressure'] as const) {
+						const x = val(v);
+						if (x === null) continue;
+						const sk = modelSkill(s.model, v, lead);
+						let xc = x - sk.bias;
+						if (v !== 'temp' && v !== 'pressure') xc = Math.max(0, xc);
+						add(v, xc, sk.weight * fw);
+					}
+					const spd = val('windSpeed');
+					const dir = val('windDir');
+					if (spd !== null && dir !== null) {
+						const w = modelSkill(s.model, 'windSpeed', lead).weight * fw;
+						const r = (dir * Math.PI) / 180;
+						// Direction is "from", so the vector points the opposite way.
+						add('windU', -spd * Math.sin(r), w);
+						add('windV', -spd * Math.cos(r), w);
+					}
+				}
+				const o = ti * N + p;
+				for (const k of ['temp', 'precip', 'windSpeed', 'gust', 'cloud', 'pressure', 'windU', 'windV'] as GridVar[]) {
+					const a = acc[k];
+					if (a && a.w > 0) fields.get(k)![o] = a.s / a.w;
+				}
+				const ta = acc.temp;
+				if (ta && ta.w > 0) {
+					const mean = ta.s / ta.w;
+					fields.get('spread')![o] = Math.sqrt(Math.max(0, ta.s2! / ta.w - mean * mean));
+				}
+			}
+		}
+
+		const meta: GridMeta = {
+			west: config.grid.west,
+			south: config.grid.south,
+			east: config.grid.east,
+			north: config.grid.north,
+			step: config.grid.step,
+			nx,
+			ny,
+			times,
+			generatedAt: now,
+			models: [...usedModels]
+		};
+		const next = new Map<GridVar, GridPayload>();
+		for (const v of GRID_OUT) {
+			const payload: GridPayload = { ...meta, var: v, ...ENC[v], data: encode(fields.get(v)!, v) };
+			next.set(v, payload);
+			kvSet(`grid:${v}`, payload, 2 * config.grid.refreshMinutes * 60_000 + DAY);
+		}
+		memo = next;
+		markSource('grid', 'Map grid', usedModels.size > 0, usedModels.size ? undefined : 'no model data', `${N} points × ${usedModels.size} models`);
+		log(`grid: ${N} points, ${usedModels.size} models, ${nT} hours in ${Date.now() - t0} ms`);
+	})().finally(() => (building = null));
+	return building;
+}
+
+export function getGrid(v: GridVar): GridPayload | null {
+	if (memo?.has(v)) return memo.get(v)!;
+	const c = kvGet<GridPayload>(`grid:${v}`, true);
+	return c?.value ?? null;
+}

@@ -1,0 +1,52 @@
+// Background jobs. Each job reschedules itself after it finishes, so a slow run can never
+// overlap with the next one.
+import { config } from './config.ts';
+import { kvGet } from './db.ts';
+import { buildGrid, getGrid } from './grid.ts';
+import { getPoint, getWarnings } from './point.ts';
+import { collectObs, log, prune, recomputeSkill, runVerification, savedLocations, scorePending } from './verify.ts';
+
+const MIN = 60_000;
+let started = false;
+
+function every(name: string, minutes: number, fn: () => Promise<unknown>, initialDelayMs = 0) {
+	const run = async () => {
+		try {
+			await fn();
+		} catch (e) {
+			log(`${name} failed:`, (e as Error).stack ?? e);
+		} finally {
+			setTimeout(run, minutes * MIN).unref?.();
+		}
+	};
+	setTimeout(run, initialDelayMs).unref?.();
+}
+
+export async function refreshSavedLocations() {
+	for (const l of savedLocations()) {
+		await getPoint(l.lat, l.lon, { name: l.name, saved: true, force: true });
+	}
+}
+
+export function startScheduler() {
+	if (started) return;
+	started = true;
+	log(`starting${config.mock ? ' in MOCK mode' : ''}; data dir ${config.dataDir}`);
+	try {
+		recomputeSkill();
+	} catch (e) {
+		log('skill load failed', e);
+	}
+
+	// Observations first: verification needs stations, and the map wants them.
+	every('observations', 20, async () => {
+		await collectObs();
+		scorePending();
+	});
+	every('warnings', 30, () => getWarnings());
+	// If there's no cached grid at all, build one straight away; otherwise wait a little.
+	every('grid', config.grid.refreshMinutes, () => buildGrid(), getGrid('temp') ? 2 * MIN : 5_000);
+	every('saved locations', config.point.refreshMinutes, () => refreshSavedLocations(), 15_000);
+	every('verification', config.verify.refreshMinutes, () => runVerification(), kvGet('skill:rows') ? 10 * MIN : 45_000);
+	every('prune', 24 * 60, async () => prune(), 60 * MIN);
+}
