@@ -12,7 +12,8 @@ let demSource: InstanceType<typeof mlcontour.DemSource> | null = null;
 
 export function setupTerrainProtocols(maplibregl: { addProtocol: (id: string, fn: never) => void }) {
 	if (demSource) return;
-	demSource = new mlcontour.DemSource({ url: demUrl(), encoding: 'terrarium', maxzoom: 13, worker: false, cacheSize: 200 });
+	demSource = new mlcontour.DemSource({ url: demUrl(), encoding: 'terrarium', maxzoom: 13, worker: true, cacheSize: 200 });
+	// Contour tracing runs in maplibre-contour's own (inline) web worker, off the main thread.
 	demSource.setupMaplibre(maplibregl as never);
 }
 

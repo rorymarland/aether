@@ -99,6 +99,20 @@
 	:global(.icon-btn[aria-pressed='true']) {
 		color: #e0a31a;
 	}
+	/* Frosted-glass blur over a live WebGL map is very expensive on phones (iOS re-blurs every
+	   frame the map moves). Use solid panels there instead. */
+	@media (hover: none) and (pointer: coarse) {
+		:global(:root) {
+			--surface: rgba(247, 249, 251, 0.97);
+		}
+		:global(:root[data-theme='dark']) {
+			--surface: rgba(22, 30, 41, 0.97);
+		}
+		:global(*) {
+			backdrop-filter: none !important;
+			-webkit-backdrop-filter: none !important;
+		}
+	}
 	@media (prefers-reduced-motion: reduce) {
 		:global(*) {
 			transition: none !important;

@@ -20,6 +20,8 @@ export interface FrameMeta {
 }
 interface Frame extends FrameMeta {
 	gz: Buffer;
+	/** Half-resolution version for phones, built on first request. */
+	gzHalf?: Buffer;
 }
 
 interface State {
@@ -52,13 +54,43 @@ function grid(): DisplayGrid {
  * Quantise, then delta-encode along each row (the PNG "Sub" filter) before gzip. Rain fields
  * are spatially smooth, so the differences are mostly small and compress far better.
  */
-function encode(values: Float32Array): Buffer {
-	const w = grid().width;
-	const q = new Uint8Array(values.length);
-	for (let i = 0; i < values.length; i++) q[i] = quantise(values[i]);
+function deltaGzip(q: Uint8Array, w: number): Buffer {
 	const d = new Uint8Array(q.length);
 	for (let i = 0; i < q.length; i++) d[i] = i % w === 0 ? q[i] : (q[i] - q[i - 1]) & 255;
 	return zlib.gzipSync(d, { level: 7 });
+}
+
+function encode(values: Float32Array): Buffer {
+	const q = new Uint8Array(values.length);
+	for (let i = 0; i < values.length; i++) q[i] = quantise(values[i]);
+	return deltaGzip(q, grid().width);
+}
+
+/**
+ * Half-resolution frame: each 2×2 block keeps its heaviest rain (so cores don't wash out);
+ * a block is "no coverage" only if all four cells are.
+ */
+function halve(gz: Buffer): Buffer {
+	const g = grid();
+	const d = zlib.gunzipSync(gz);
+	const q = new Uint8Array(d.length);
+	for (let i = 0; i < d.length; i++) q[i] = i % g.width === 0 ? d[i] : (d[i] + q[i - 1]) & 255;
+	const w2 = Math.floor(g.width / 2);
+	const h2 = Math.floor(g.height / 2);
+	const out = new Uint8Array(w2 * h2);
+	for (let y = 0; y < h2; y++)
+		for (let x = 0; x < w2; x++) {
+			let best = -1;
+			let nodata = 0;
+			for (let j = 0; j < 2; j++)
+				for (let i = 0; i < 2; i++) {
+					const v = q[(2 * y + j) * g.width + 2 * x + i];
+					if (v === 255) nodata++;
+					else if (v > best) best = v;
+				}
+			out[y * w2 + x] = nodata === 4 ? 255 : best;
+		}
+	return deltaGzip(out, w2);
 }
 
 /** Slots (unix ms) we'd like to hold: the history window ending at the newest published one. */
@@ -196,8 +228,11 @@ export function radarMeta() {
 	};
 }
 
-export function radarFrame(t: number): Buffer | null {
-	return state.frames.find((f) => f.t === t)?.gz ?? null;
+export function radarFrame(t: number, scale = 1): Buffer | null {
+	const f = state.frames.find((x) => x.t === t);
+	if (!f) return null;
+	if (scale === 2) return (f.gzHalf ??= halve(f.gz));
+	return f.gz;
 }
 
 export interface PointRadar {

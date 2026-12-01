@@ -74,6 +74,8 @@ export function intensityWord(r: number): string {
 
 export class RadarFrames {
 	meta: RadarMeta | null = null;
+	/** 2 = half resolution (phones). */
+	constructor(private scale: 1 | 2 = 1) {}
 	private cache = new Map<number, Uint8Array>();
 	private pending = new Map<number, Promise<Uint8Array | null>>();
 
@@ -81,6 +83,10 @@ export class RadarFrames {
 		try {
 			const r = await fetch('/api/radar');
 			this.meta = r.ok ? await r.json() : null;
+			// Frame dimensions at the resolution we fetch.
+			if (this.meta?.grid && this.scale === 2) {
+				this.meta.grid = { ...this.meta.grid, width: Math.floor(this.meta.grid.width / 2), height: Math.floor(this.meta.grid.height / 2) };
+			}
 		} catch {
 			this.meta = null;
 		}
@@ -100,7 +106,7 @@ export class RadarFrames {
 		const p0 = this.pending.get(t);
 		if (p0) return p0;
 		const w = this.meta?.grid?.width ?? 1;
-		const p = fetch(`/api/radar/frame/${t}`)
+		const p = fetch(`/api/radar/frame/${t}${this.scale === 2 ? '?scale=2' : ''}`)
 			.then(async (r) => {
 				if (!r.ok) return null;
 				const d = new Uint8Array(await r.arrayBuffer());
@@ -116,29 +122,31 @@ export class RadarFrames {
 	}
 
 	/** Load all frames, nearest to `around` first, a few at a time. */
-	async preload(around: number, onEach?: () => void) {
+	async preload(around: number, onEach?: (t: number) => void) {
 		const ts = (this.meta?.frames ?? []).map((f) => f.t).sort((a, b) => Math.abs(a - around) - Math.abs(b - around));
 		const queue = [...ts];
 		const worker = async () => {
 			for (let t = queue.shift(); t !== undefined; t = queue.shift()) {
 				await this.load(t);
-				onEach?.();
+				onEach?.(t);
 			}
 		};
-		await Promise.all([worker(), worker(), worker(), worker()]);
+		await Promise.all(this.scale === 2 ? [worker(), worker()] : [worker(), worker(), worker(), worker()]);
 	}
 
-	/** Paint a frame into a canvas sized to the radar grid. */
+	private img: ImageData | null = null;
+	/** Paint a frame into a canvas sized to the radar grid (reusing one pixel buffer). */
 	draw(canvas: HTMLCanvasElement, data: Uint8Array, lut: Uint8ClampedArray) {
 		const g = this.meta!.grid!;
 		if (canvas.width !== g.width) canvas.width = g.width;
 		if (canvas.height !== g.height) canvas.height = g.height;
 		const ctx = canvas.getContext('2d')!;
-		const img = ctx.createImageData(g.width, g.height);
-		const px = new Uint32Array(img.data.buffer);
+		if (!this.img || this.img.width !== g.width || this.img.height !== g.height) this.img = ctx.createImageData(g.width, g.height);
+		const px = new Uint32Array(this.img.data.buffer);
 		const lut32 = new Uint32Array(lut.buffer);
-		for (let i = 0; i < data.length; i++) px[i] = lut32[data[i]];
-		ctx.putImageData(img, 0, 0);
+		const n = Math.min(px.length, data.length);
+		for (let i = 0; i < n; i++) px[i] = lut32[data[i]];
+		ctx.putImageData(this.img, 0, 0);
 	}
 
 	/** Rain rate at a lon/lat from a frame, or NaN. */

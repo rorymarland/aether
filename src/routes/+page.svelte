@@ -2,10 +2,10 @@
 	import { onDestroy, onMount } from 'svelte';
 	import * as maplibregl from 'maplibre-gl';
 	import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
-	import type { Map as MLMap, StyleSpecification, GeoJSONSource, ImageSource } from 'maplibre-gl';
+	import type { Map as MLMap, StyleSpecification, GeoJSONSource } from 'maplibre-gl';
 	import type { Observation, PointForecast, SavedLocation } from '#lib/shared/types.ts';
 	import { loadField, type Field, clearFieldCache } from '#lib/client/grid.ts';
-	import { renderField, isobars, WindParticles } from '#lib/client/map/render.ts';
+	import { renderFieldInto, fieldCoords, isobars, WindParticles, isTouch } from '#lib/client/map/render.ts';
 	import { addTerrain, set3D, setTerrainVisible, setupTerrainProtocols, tuneBasemap } from '#lib/client/map/terrain.ts';
 	import { SCALES, DARK_CLOUD, WIND_UNITS, cssColour, temp, wind, fmtHour, ago, type WindUnit } from '#lib/client/scales.ts';
 	import Panel from '#lib/client/components/Panel.svelte';
@@ -60,9 +60,8 @@
 	let timeIndex = $state(0);
 	let playing = $state(false);
 	// ---------- radar ----------
-	const radar = new RadarFrames();
+	const radar = new RadarFrames(isTouch ? 2 : 1);
 	let radarMeta = $state<RadarMeta | null>(null);
-	let radarLoaded = $state(0); // bumps as frames arrive, to re-render
 	let radarCanvas: HTMLCanvasElement | null = null;
 	let lut = makeLut(false);
 
@@ -84,6 +83,10 @@
 	let loadingPoint = $state(false);
 	let pointError = $state<string | null>(null);
 	let panelOpen = $state(true);
+	// Phones: the panel is a bottom sheet, and overlay options live in a menu.
+	let mobile = $state(false);
+	let sheet = $state<'peek' | 'half' | 'full'>('peek');
+	let showOptions = $state(false);
 	let expanded = $state(false);
 	let selectedTime = $state(Date.now());
 	let locations = $state<SavedLocation[]>([]);
@@ -139,9 +142,11 @@
 		const before = firstSymbolId();
 		const { west, east, north, south } = field?.meta ?? { west: -11, east: 2.5, north: 61, south: 49.5 };
 		if (!map.getSource('field')) {
+			fieldCanvas ??= document.createElement('canvas');
 			map.addSource('field', {
-				type: 'image',
-				url: 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==',
+				type: 'canvas',
+				canvas: fieldCanvas,
+				animate: false,
 				coordinates: [
 					[west, north],
 					[east, north],
@@ -222,8 +227,8 @@
 		}
 		if (show3D) set3D(map, true);
 		applyVisibility();
-		drawField();
-		drawIsobars();
+		lastRadarDrawn = '';
+		scheduleDraw(true);
 		drawStations();
 	}
 
@@ -254,6 +259,7 @@
 		);
 	}
 
+	let lastRadarDrawn = '';
 	/** Show the radar frame for the current timeline position (if it's a radar frame). */
 	function drawRadarFrame(): boolean {
 		if (!map || layer !== 'radar' || !radarMeta?.available) return false;
@@ -264,22 +270,51 @@
 		if (!showRadarLayer || !radarCanvas) return showRadarLayer;
 		const data = radar.get(entry.t);
 		if (!data) {
-			radar.load(entry.t).then(() => radarLoaded++);
+			radar.load(entry.t).then(() => {
+				if (times[timeIndex] === entry.t) scheduleDraw();
+			});
 			return true;
 		}
-		radar.draw(radarCanvas, data, lut);
-		const src = map.getSource('radar') as maplibregl.CanvasSource | undefined;
-		if (src) {
-			src.play();
-			requestAnimationFrame(() => src.pause());
+		if (lastRadarDrawn !== `${entry.t}|${theme}`) {
+			lastRadarDrawn = `${entry.t}|${theme}`;
+			radar.draw(radarCanvas, data, lut);
+			refreshCanvasSource('radar');
 		}
 		return true;
 	}
 
+	// ---------- redraw scheduling ----------
+	// Everything that changes the map picture goes through one requestAnimationFrame, and each
+	// piece is skipped if its inputs haven't changed. Previously every radar frame arriving in
+	// the background re-rendered the field and re-contoured the isobars.
+	let drawQueued = false;
+	let lastFieldKey = '';
+	let lastIsobarKey = '';
+	const isobarCache = new Map<string, GeoJSON.FeatureCollection>();
+	let fieldCanvas: HTMLCanvasElement | null = null;
+	function scheduleDraw(force = false) {
+		if (force) lastFieldKey = lastIsobarKey = '';
+		if (drawQueued) return;
+		drawQueued = true;
+		requestAnimationFrame(() => {
+			drawQueued = false;
+			drawField();
+			if (fieldU && particles) particles.setTime(fieldU.timeIndex(times[timeIndex] ?? Date.now()));
+			drawIsobars();
+		});
+	}
+
+	/** Push a canvas's new pixels to its MapLibre canvas source. */
+	function refreshCanvasSource(id: string) {
+		const src = map?.getSource(id) as maplibregl.CanvasSource | undefined;
+		if (!src) return;
+		src.play();
+		requestAnimationFrame(() => src.pause());
+	}
+
 	function drawField() {
 		if (!map || !field) return;
-		const src = map.getSource('field') as ImageSource | undefined;
-		if (!src) return;
+		if (!map.getSource('field')) return;
 		if (layer === 'radar') {
 			if (drawRadarFrame() && currentKind !== 'model') return;
 		} else {
@@ -290,14 +325,31 @@
 		// In radar mode the model segment uses the radar palette, so the hand-over is seamless.
 		const stops = layer === 'radar' ? RADAR_LEGEND.stops : fl === 'cloud' && theme === 'dark' ? DARK_CLOUD : SCALES[fl].stops;
 		const ti = field.timeIndex(times[timeIndex] ?? Date.now());
-		const { url, coords } = renderField(field, ti, stops);
-		src.updateImage({ url, coordinates: coords });
+		const key = `${fl}|${layer === 'radar'}|${theme}|${field.meta.generatedAt}|${ti}`;
+		if (key === lastFieldKey) return;
+		lastFieldKey = key;
+		renderFieldInto(fieldCanvas!, field, ti, stops);
+		const src = map.getSource('field') as maplibregl.CanvasSource;
+		src.setCoordinates(fieldCoords(field));
+		refreshCanvasSource('field');
 	}
 
 	function drawIsobars() {
 		if (!map || !fieldP || !showIsobars) return;
 		const src = map.getSource('isobars') as GeoJSONSource | undefined;
-		src?.setData(isobars(fieldP, fieldP.timeIndex(times[timeIndex] ?? Date.now())));
+		if (!src) return;
+		// Pressure is hourly, so the 5-minute radar steps mostly map to the same isobars.
+		const ti = fieldP.timeIndex(times[timeIndex] ?? Date.now());
+		const key = `${fieldP.meta.generatedAt}|${ti}`;
+		if (key === lastIsobarKey) return;
+		lastIsobarKey = key;
+		let fc = isobarCache.get(key);
+		if (!fc) {
+			fc = isobars(fieldP, ti);
+			if (isobarCache.size > 80) isobarCache.delete(isobarCache.keys().next().value!);
+			isobarCache.set(key, fc);
+		}
+		src.setData(fc);
 	}
 
 	function drawStations() {
@@ -331,7 +383,7 @@
 		field = f;
 		await Promise.resolve();
 		timeIndex = nearestIndex(keepT ?? Date.now());
-		if (map?.getSource('field')) drawField();
+		scheduleDraw();
 	}
 
 	async function loadSupport() {
@@ -340,7 +392,7 @@
 			particles.setFields(fieldU, fieldV, fieldU?.timeIndex(times[timeIndex] ?? Date.now()) ?? 0);
 			applyVisibility();
 		}
-		drawIsobars();
+		scheduleDraw();
 	}
 
 	async function loadObs() {
@@ -370,7 +422,10 @@
 		// Keep the same wall-clock time selected across refreshes; start at "now" the first time.
 		await Promise.resolve();
 		if (layer === 'radar') timeIndex = nearestIndex(first || !keepT ? Date.now() : keepT);
-		radar.preload(Date.now(), () => radarLoaded++);
+		lastRadarDrawn = '';
+		radar.preload(Date.now(), (t) => {
+			if (times[timeIndex] === t) scheduleDraw();
+		});
 	}
 
 	async function loadLocations() {
@@ -457,10 +512,8 @@
 		// redraw on time or layer change
 		void timeIndex;
 		void layer;
-		void radarLoaded;
-		drawField();
-		if (fieldU && particles) particles.setTime(fieldU.timeIndex(times[timeIndex] ?? Date.now()));
-		drawIsobars();
+		void field;
+		scheduleDraw();
 		if (times[timeIndex]) selectedTime = times[timeIndex];
 	});
 	$effect(() => {
@@ -469,7 +522,7 @@
 		void showParticles;
 		void showTerrain;
 		applyVisibility();
-		if (showIsobars) drawIsobars();
+		if (showIsobars) scheduleDraw();
 	});
 	$effect(() => {
 		if (playing) {
@@ -501,7 +554,8 @@
 		persist('theme', t);
 		document.documentElement.dataset.theme = t;
 		lut = makeLut(t === 'dark');
-		radarLoaded++;
+		lastRadarDrawn = '';
+		scheduleDraw(true);
 		particles?.setColour(t === 'dark' ? 'rgba(240,245,250,0.4)' : 'rgba(27,36,48,0.32)');
 		if (map) {
 			const style = await styleFor(t);
@@ -510,6 +564,9 @@
 	}
 
 	onMount(() => {
+		const mq = window.matchMedia('(max-width: 720px)');
+		mobile = mq.matches;
+		mq.addEventListener('change', (e) => (mobile = e.matches));
 		theme = (stored('theme', 'light') as 'light' | 'dark') ?? 'light';
 		document.documentElement.dataset.theme = theme;
 		lut = makeLut(theme === 'dark');
@@ -532,21 +589,38 @@
 					[-11, 49.5],
 					[2.5, 61]
 				],
-				fitBoundsOptions: { padding: { top: 70, bottom: 110, left: 20, right: window.innerWidth > 900 ? 400 : 20 } },
+				// Frame the UK in whatever part of the screen isn't covered by panels.
+				fitBoundsOptions: {
+					padding: mobile
+						? { top: 64, bottom: 190 + 118, left: 8, right: 8 }
+						: { top: 70, bottom: 110, left: 20, right: window.innerWidth > 900 ? 400 : 20 }
+				},
 				minZoom: 3,
 				maxZoom: 12,
-				attributionControl: false
+				attributionControl: false,
+				// iPhones report 3×; rendering the map at 2× looks the same and is far cheaper.
+				pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+				fadeDuration: isTouch ? 0 : 300
 			});
 			map = m;
 			// Handy for debugging from the browser console.
 			(window as unknown as { __aether: unknown }).__aether = { map: m };
 			m.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: 'Forecast data: Open-Meteo, MET Norway, Met Office, NOAA AWC. Radar: contains Met Office data © Crown copyright, CC BY-SA 4.0' }), 'bottom-left');
-			m.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
+			if (!isTouch) m.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
+			// The compact attribution starts open on narrow screens; start it collapsed.
+			m.once('load', () => m.getContainer().querySelector('.maplibregl-ctrl-attrib')?.classList.remove('maplibregl-compact-show'));
 			m.on('style.load', addOverlays);
-			particles = new WindParticles(mapEl, (x, y) => m.unproject([x, y]));
+			particles = new WindParticles(
+				mapEl,
+				(x, y) => m.unproject([x, y]),
+				() => {
+					const b = m.getBounds();
+					return { west: b.getWest(), east: b.getEast(), north: b.getNorth(), south: b.getSouth(), flat: m.getPitch() < 1 && Math.abs(m.getBearing()) < 0.5 };
+				}
+			);
 			particles.setColour(theme === 'dark' ? 'rgba(240,245,250,0.4)' : 'rgba(27,36,48,0.32)');
-			m.on('movestart', () => particles?.reset());
-			m.on('moveend', () => particles?.reset());
+			m.on('movestart', () => particles?.pause());
+			m.on('moveend', () => particles?.resume());
 			m.on('resize', () => particles?.resize());
 			m.on('click', (e) => {
 				const f = m.queryRenderedFeatures(e.point, { layers: m.getLayer('stations') ? ['stations'] : [] })[0];
@@ -644,7 +718,7 @@
 	const isSaved = $derived(!!forecast && locations.some((l) => Math.abs(l.lat - forecast!.lat) < 0.01 && Math.abs(l.lon - forecast!.lon) < 0.01));
 </script>
 
-<div class="app">
+<div class="app" style="--sheet-h: {mobile && panelOpen ? `var(--sheet-${sheet})` : '0px'}">
 	<div class="map" bind:this={mapEl}></div>
 
 	{#if hoverReadout}
@@ -671,7 +745,12 @@
 				<button onclick={() => { map?.flyTo({ center: [l.lon, l.lat], zoom: Math.max(map.getZoom(), 7), duration: 800 }); openPoint(l.lat, l.lon, l.name); }}>{l.name}</button>
 			{/each}
 		</nav>
-		<div class="prefs">
+		<div class="prefs" class:collapsed={mobile}>
+			{#if mobile}
+				<button class="icon-btn" onclick={() => (showOptions = !showOptions)} aria-expanded={showOptions} aria-label="Map options" title="Map options">
+					<svg viewBox="0 0 20 20" width="19" height="19"><path d="M3 6h14M3 10h14M3 14h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" /><circle cx="7" cy="6" r="1.8" fill="var(--surface-solid)" stroke="currentColor" stroke-width="1.4" /><circle cx="13" cy="10" r="1.8" fill="var(--surface-solid)" stroke="currentColor" stroke-width="1.4" /><circle cx="8" cy="14" r="1.8" fill="var(--surface-solid)" stroke="currentColor" stroke-width="1.4" /></svg>
+				</button>
+			{/if}
 			<select bind:value={windUnit} onchange={() => persist('wind', windUnit)} aria-label="Wind units">
 				{#each Object.entries(WIND_UNITS) as [k, u] (k)}<option value={k}>{u.label}</option>{/each}
 			</select>
@@ -703,14 +782,30 @@
 		{/if}
 	</div>
 
-	<footer class="bottom">
+	{#if mobile && showOptions}
+		<div class="options" role="dialog" aria-label="Map options">
+			<label><input type="checkbox" bind:checked={showParticles} onchange={() => persist('particles', showParticles ? '1' : '0')} />Wind flow</label>
+			<label><input type="checkbox" bind:checked={showIsobars} onchange={() => persist('isobars', showIsobars ? '1' : '0')} />Isobars</label>
+			<label><input type="checkbox" bind:checked={showStations} onchange={() => persist('stations', showStations ? '1' : '0')} />Stations</label>
+			<label><input type="checkbox" bind:checked={showTerrain} onchange={() => persist('terrain', showTerrain ? '1' : '0')} />Terrain</label>
+			<label><input type="checkbox" bind:checked={show3D} onchange={() => { persist('3d', show3D ? '1' : '0'); if (map) set3D(map, show3D); }} />3D terrain</label>
+			<label class="units">Wind units
+				<select bind:value={windUnit} onchange={() => persist('wind', windUnit)}>
+					{#each Object.entries(WIND_UNITS) as [k, u] (k)}<option value={k}>{u.label}</option>{/each}
+				</select>
+			</label>
+			<button class="theme" onclick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? 'Light' : 'Dark'} theme</button>
+		</div>
+	{/if}
+
+	<footer class="bottom" class:hidden={mobile && panelOpen && sheet === 'full'}>
 		<div class="layers" role="radiogroup" aria-label="Map layer">
 			{#each LAYERS as l (l.id)}
 				<button role="radio" aria-checked={layer === l.id} class:active={layer === l.id} onclick={() => setLayer(l.id)}>{l.label}</button>
 			{/each}
 		</div>
 		<Timeline {times} {kinds} caption={frameCaption} index={timeIndex} onindex={(i) => (timeIndex = i)} {playing} onplay={(p) => (playing = p)} />
-		<div class="toggles" role="group" aria-label="Overlays">
+		<div class="toggles" role="group" aria-label="Overlays" class:hide={mobile}>
 			<label><input type="checkbox" bind:checked={showParticles} onchange={() => persist('particles', showParticles ? '1' : '0')} />Wind flow</label>
 			<label><input type="checkbox" bind:checked={showIsobars} onchange={() => persist('isobars', showIsobars ? '1' : '0')} />Isobars</label>
 			<label><input type="checkbox" bind:checked={showStations} onchange={() => persist('stations', showStations ? '1' : '0')} />Stations</label>
@@ -724,11 +819,13 @@
 			{forecast}
 			loading={loadingPoint}
 			error={pointError}
-			{expanded}
+			expanded={mobile ? sheet === 'full' : expanded}
+			{sheet}
+			onsheet={(v) => (sheet = v)}
 			selected={selectedTime}
 			{windUnit}
 			saved={isSaved}
-			onexpand={(v) => (expanded = v)}
+			onexpand={(v) => (mobile ? (sheet = v ? 'full' : 'half') : (expanded = v))}
 			onclose={() => (panelOpen = false)}
 			onselect={selectFromPanel}
 			onsave={toggleSave}
@@ -740,6 +837,62 @@
 	.app {
 		position: fixed;
 		inset: 0;
+		--sheet-peek: 190px;
+		--sheet-half: 52vh;
+		--sheet-full: 90vh;
+	}
+	.options {
+		position: absolute;
+		top: 64px;
+		right: 8px;
+		z-index: 7;
+		display: flex;
+		flex-direction: column;
+		gap: 10px;
+		padding: 12px 14px;
+		background: var(--surface-solid);
+		border: 1px solid var(--rule-strong);
+		border-radius: 12px;
+		box-shadow: var(--shadow);
+		font-size: 0.95rem;
+	}
+	.options label {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+	.options input {
+		width: 18px;
+		height: 18px;
+		accent-color: var(--accent);
+	}
+	.options .units {
+		justify-content: space-between;
+		gap: 12px;
+	}
+	.options select {
+		font: inherit;
+		color: var(--ink);
+		background: none;
+		border: 1px solid var(--rule-strong);
+		border-radius: 6px;
+		padding: 2px 4px;
+	}
+	.options .theme {
+		border: 1px solid var(--rule-strong);
+		background: none;
+		color: var(--ink);
+		border-radius: 8px;
+		padding: 6px 10px;
+		font: inherit;
+	}
+	.toggles.hide,
+	.bottom.hidden {
+		display: none;
+	}
+	.prefs.collapsed select,
+	.prefs.collapsed > :global(button[title='Switch theme']) {
+		display: none;
 	}
 	.map {
 		position: absolute;
@@ -1047,21 +1200,54 @@
 		}
 	}
 	@media (max-width: 720px) {
+		.top {
+			top: calc(8px + env(safe-area-inset-top));
+			left: 8px;
+			right: 8px;
+			gap: 6px;
+		}
+		.brand span {
+			display: none;
+		}
+		.brand {
+			padding: 7px 9px;
+		}
+		.search {
+			flex: 1;
+			min-width: 0;
+		}
 		.search input {
-			width: 140px;
+			width: 100%;
+			box-sizing: border-box;
+		}
+		.results {
+			width: calc(100vw - 16px);
+			left: -48px;
+		}
+		.bottom {
+			left: 6px;
+			right: 6px;
+			bottom: calc(var(--sheet-h) + 6px);
+			padding: 8px 10px 4px;
+			gap: 6px;
+			transition: bottom 200ms ease;
 		}
 		.layers {
 			overflow-x: auto;
+			scrollbar-width: none;
 		}
-		.bottom {
-			bottom: calc(46vh + 8px);
+		.layers button {
+			padding: 6px 9px;
 		}
 		.legend-wrap {
 			display: none;
 		}
 		:global(.maplibregl-ctrl-bottom-right),
 		:global(.maplibregl-ctrl-bottom-left) {
-			bottom: calc(46vh + 150px);
+			bottom: calc(var(--sheet-h) + 122px);
+		}
+		.readout {
+			display: none;
 		}
 	}
 </style>

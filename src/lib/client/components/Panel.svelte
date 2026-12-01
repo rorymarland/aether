@@ -20,7 +20,9 @@
 		onexpand,
 		onclose,
 		onselect,
-		onsave
+		onsave,
+		sheet = 'half',
+		onsheet
 	}: {
 		forecast: PointForecast | null;
 		loading: boolean;
@@ -33,7 +35,27 @@
 		onclose: () => void;
 		onselect: (t: number) => void;
 		onsave: () => void;
+		/** Phone bottom-sheet height. Ignored on wider screens. */
+		sheet?: 'peek' | 'half' | 'full';
+		onsheet?: (s: 'peek' | 'half' | 'full') => void;
 	} = $props();
+
+	// Bottom-sheet handle: tap to cycle, drag up/down to grow/shrink.
+	const ORDER = ['peek', 'half', 'full'] as const;
+	let dragY: number | null = null;
+	function handleDown(e: PointerEvent) {
+		dragY = e.clientY;
+		(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+	}
+	function handleUp(e: PointerEvent) {
+		if (dragY === null) return;
+		const dy = e.clientY - dragY;
+		dragY = null;
+		const i = ORDER.indexOf(sheet);
+		if (Math.abs(dy) < 8) onsheet?.(ORDER[(i + 1) % ORDER.length]);
+		else if (dy < 0) onsheet?.(ORDER[Math.min(2, i + 1)]);
+		else onsheet?.(ORDER[Math.max(0, i - 1)]);
+	}
 
 	type Tab = 'forecast' | 'charts' | 'models' | 'accuracy' | 'sources';
 	let tab = $state<Tab>('forecast');
@@ -70,7 +92,8 @@
 	const tStops = SCALES.temp.stops;
 </script>
 
-<aside class="panel" class:expanded aria-label="Forecast panel">
+<aside class="panel sheet-{sheet}" class:expanded aria-label="Forecast panel">
+	<button class="handle" aria-label="Resize forecast sheet" onpointerdown={handleDown} onpointerup={handleUp}><span></span></button>
 	<header class="head">
 		<div class="place">
 			<h2>{forecast?.name ?? (forecast ? `${forecast.lat.toFixed(3)}, ${forecast.lon.toFixed(3)}` : 'Forecast')}</h2>
@@ -569,6 +592,9 @@
 		margin-top: 8px;
 		line-height: 1.45;
 	}
+	.handle {
+		display: none;
+	}
 	@media (max-width: 720px) {
 		.panel,
 		.panel.expanded {
@@ -577,15 +603,49 @@
 			right: 0;
 			bottom: 0;
 			width: auto;
-			height: 46vh;
-			border-radius: 14px 14px 0 0;
+			border-radius: 16px 16px 0 0;
 			background: var(--surface-solid);
+			transition: height 200ms ease;
+			padding-bottom: env(safe-area-inset-bottom);
 		}
-		.panel.expanded {
-			height: 88vh;
+		.panel.sheet-peek {
+			height: var(--sheet-peek);
+		}
+		.panel.sheet-half {
+			height: var(--sheet-half);
+		}
+		.panel.sheet-full {
+			height: var(--sheet-full);
+		}
+		.panel.sheet-peek .body {
+			overflow: hidden;
+		}
+		.handle {
+			display: grid;
+			place-items: center;
+			width: 100%;
+			height: 22px;
+			border: 0;
+			background: none;
+			padding: 0;
+			cursor: grab;
+			touch-action: none;
+			flex: none;
+		}
+		.handle span {
+			width: 40px;
+			height: 5px;
+			border-radius: 3px;
+			background: var(--rule-strong);
+		}
+		.head {
+			padding-top: 0;
 		}
 		.facts {
 			grid-template-columns: repeat(2, 1fr);
+		}
+		.tabs {
+			overflow-x: auto;
 		}
 	}
 </style>
