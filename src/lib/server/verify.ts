@@ -83,7 +83,7 @@ export function allStations(): Station[] {
 }
 
 export function savedLocations() {
-	return db().prepare('SELECT id, name, lat, lon, is_home AS isHome FROM locations ORDER BY is_home DESC, id').all() as {
+	return db().prepare('SELECT id, name, lat, lon, is_home AS isHome FROM locations ORDER BY sort, id').all() as {
 		id: number;
 		name: string;
 		lat: number;

@@ -11,6 +11,9 @@
 	import Panel from '#lib/client/components/Panel.svelte';
 	import Timeline from '#lib/client/components/Timeline.svelte';
 	import Legend from '#lib/client/components/Legend.svelte';
+	import PlacesManager from '#lib/client/components/PlacesManager.svelte';
+	import type { PlaceChip } from '#lib/client/components/PlacesStrip.svelte';
+	import { solarElevation } from '#lib/shared/geo.ts';
 	import { RadarFrames, makeLut, RADAR_LEGEND, intensityWord, type RadarMeta } from '#lib/client/radar.ts';
 
 	type LayerId = 'radar' | 'temp' | 'precip' | 'windSpeed' | 'gust' | 'cloud' | 'pressure' | 'spread';
@@ -82,6 +85,15 @@
 	let forecast = $state<PointForecast | null>(null);
 	let loadingPoint = $state(false);
 	let pointError = $state<string | null>(null);
+	// Favourites: forecasts are prefetched so flicking between places is instant.
+	const placeKey = (lat: number, lon: number) => `${lat.toFixed(3)},${lon.toFixed(3)}`;
+	let cache = $state<Record<string, { f: PointForecast; at: number }>>({});
+	let here = $state<{ lat: number; lon: number } | null>(null);
+	let locating = $state(false);
+	let managing = $state(false);
+	let manageFocus = $state<number | null>(null);
+	let slideDir = $state(0);
+	let pointSeq = 0;
 	let panelOpen = $state(true);
 	// Phones: the panel is a bottom sheet, and overlay options live in a menu.
 	let mobile = $state(false);
@@ -428,8 +440,9 @@
 		});
 	}
 
-	async function loadLocations() {
-		locations = await (await fetch('/api/locations')).json();
+	async function loadLocations(fetchList = true) {
+		if (fetchList) locations = await (await fetch('/api/locations')).json();
+		prefetchFavourites();
 		for (const m of savedMarkers) m.remove();
 		savedMarkers = [];
 		if (!map) return;
@@ -447,10 +460,23 @@
 		}
 	}
 
-	async function openPoint(lat: number, lon: number, name?: string) {
+	async function openPoint(lat: number, lon: number, name?: string, dir = 0) {
+		slideDir = dir;
 		panelOpen = true;
-		loadingPoint = true;
 		pointError = null;
+		const seq = ++pointSeq;
+		const key = placeKey(lat, lon);
+		const hit = cache[key];
+		// Show a cached forecast straight away; refresh it underneath if it's getting old.
+		if (hit) {
+			forecast = name ? { ...hit.f, name } : hit.f;
+			loadingPoint = false;
+		} else loadingPoint = true;
+		try {
+			localStorage.setItem('aether:last', JSON.stringify({ lat, lon, name }));
+		} catch {
+			/* private mode */
+		}
 		if (map) {
 			if (!pointMarker) {
 				const el = document.createElement('div');
@@ -463,30 +489,162 @@
 		const qs = new URLSearchParams({ lat: lat.toFixed(4), lon: lon.toFixed(4) });
 		if (name ?? saved?.name) qs.set('name', (name ?? saved?.name)!);
 		if (saved) qs.set('saved', '1');
+		if (hit && Date.now() - hit.at < 5 * 60_000) return;
 		try {
 			const r = await fetch(`/api/point?${qs}`);
 			if (!r.ok) throw new Error((await r.text()) || `HTTP ${r.status}`);
-			forecast = await r.json();
+			const f: PointForecast = await r.json();
+			cache[key] = { f, at: Date.now() };
+			if (seq === pointSeq) forecast = f;
 		} catch (e) {
-			pointError = (e as Error).message;
+			if (seq === pointSeq && !hit) pointError = (e as Error).message;
 		} finally {
-			loadingPoint = false;
+			if (seq === pointSeq) loadingPoint = false;
 		}
+	}
+
+	/** Fetch every favourite in the background, a couple at a time. */
+	async function prefetchFavourites() {
+		const todo = locations.filter((l) => {
+			const c = cache[placeKey(l.lat, l.lon)];
+			return !c || Date.now() - c.at > 10 * 60_000;
+		});
+		const worker = async () => {
+			for (let l = todo.shift(); l; l = todo.shift()) {
+				try {
+					const r = await fetch(`/api/point?${new URLSearchParams({ lat: l.lat.toFixed(4), lon: l.lon.toFixed(4), name: l.name, saved: '1' })}`);
+					if (r.ok) cache[placeKey(l.lat, l.lon)] = { f: await r.json(), at: Date.now() };
+				} catch {
+					/* try again next round */
+				}
+			}
+		};
+		await Promise.all([worker(), worker()]);
+	}
+
+	function sameSpot(a: { lat: number; lon: number }, b: { lat: number; lon: number }) {
+		return Math.abs(a.lat - b.lat) < 0.01 && Math.abs(a.lon - b.lon) < 0.01;
+	}
+	const activePlace = $derived.by((): number | 'here' | null => {
+		if (!forecast) return null;
+		const l = locations.find((x) => sameSpot(x, forecast!));
+		if (l) return l.id;
+		if (here && sameSpot(here, forecast)) return 'here';
+		return null;
+	});
+	function nowOf(f: PointForecast | undefined) {
+		if (!f) return {};
+		const t = Date.now();
+		let best = f.hours[0];
+		for (const h of f.hours) if (Math.abs(h.t - t) < Math.abs(best.t - t)) best = h;
+		return best ? { temp: best.temp?.mean, code: best.code, night: solarElevation(f.lat, f.lon, best.t) < -0.8 } : {};
+	}
+	const placeChips = $derived<PlaceChip[]>(
+		locations.map((l) => ({ id: l.id, name: l.name, isHome: l.isHome, ...nowOf(cache[placeKey(l.lat, l.lon)]?.f) }))
+	);
+
+	function goTo(lat: number, lon: number, name?: string, dir = 0) {
+		map?.easeTo({ center: [lon, lat], zoom: Math.max(map.getZoom(), 7), duration: 600 });
+		openPoint(lat, lon, name, dir);
+	}
+	function pickPlace(id: number | 'here') {
+		if (id === 'here') return locate();
+		const i = locations.findIndex((l) => l.id === id);
+		const cur = locations.findIndex((l) => l.id === activePlace);
+		const l = locations[i];
+		if (l) goTo(l.lat, l.lon, l.name, cur < 0 ? 0 : Math.sign(i - cur));
+	}
+	function stepPlace(dir: -1 | 1) {
+		if (!locations.length) return;
+		const cur = locations.findIndex((l) => l.id === activePlace);
+		const i = cur < 0 ? (dir > 0 ? 0 : locations.length - 1) : (cur + dir + locations.length) % locations.length;
+		const l = locations[i];
+		goTo(l.lat, l.lon, l.name, dir);
+	}
+	function locate() {
+		if (!navigator.geolocation) {
+			pointError = 'This browser cannot share its location.';
+			return;
+		}
+		locating = true;
+		navigator.geolocation.getCurrentPosition(
+			(p) => {
+				locating = false;
+				here = { lat: p.coords.latitude, lon: p.coords.longitude };
+				const saved = locations.find((l) => sameSpot(l, here!));
+				goTo(here.lat, here.lon, saved?.name ?? 'My location');
+			},
+			(e) => {
+				locating = false;
+				panelOpen = true;
+				pointError = e.code === e.PERMISSION_DENIED ? 'Location access is turned off for this site. Allow it in your browser settings to use My location.' : 'Could not find your location just now.';
+			},
+			{ enableHighAccuracy: false, timeout: 12_000, maximumAge: 5 * 60_000 }
+		);
+	}
+
+	async function patchLocations(body: unknown) {
+		const r = await fetch('/api/locations', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+		if (r.ok) {
+			locations = await r.json();
+			await loadLocations(false);
+		}
+	}
+	async function renamePlace(id: number, name: string) {
+		const l = locations.find((x) => x.id === id);
+		await patchLocations({ id, name });
+		if (l && forecast && sameSpot(l, forecast)) forecast = { ...forecast, name };
+		if (l) {
+			const c = cache[placeKey(l.lat, l.lon)];
+			if (c) cache[placeKey(l.lat, l.lon)] = { ...c, f: { ...c.f, name } };
+		}
+	}
+	async function movePlace(id: number, dir: -1 | 1) {
+		const ids = locations.map((l) => l.id);
+		const i = ids.indexOf(id);
+		const j = i + dir;
+		if (i < 0 || j < 0 || j >= ids.length) return;
+		[ids[i], ids[j]] = [ids[j], ids[i]];
+		locations = ids.map((x) => locations.find((l) => l.id === x)!);
+		await patchLocations({ order: ids });
+	}
+	async function removePlace(id: number) {
+		await fetch(`/api/locations?id=${id}`, { method: 'DELETE' });
+		await loadLocations();
+	}
+	function onKey(e: KeyboardEvent) {
+		const t = e.target as HTMLElement;
+		if (managing || t.closest('input, select, textarea') || e.metaKey || e.ctrlKey || e.altKey) return;
+		if (e.key === '[') stepPlace(-1);
+		else if (e.key === ']') stepPlace(1);
 	}
 
 	async function toggleSave() {
 		if (!forecast) return;
-		const existing = locations.find((l) => Math.abs(l.lat - forecast!.lat) < 0.01 && Math.abs(l.lon - forecast!.lon) < 0.01);
+		const existing = locations.find((l) => sameSpot(l, forecast!));
 		if (existing) {
-			if (existing.isHome) return;
+			if (existing.isHome) {
+				manageFocus = null;
+				managing = true;
+				return;
+			}
 			await fetch(`/api/locations?id=${existing.id}`, { method: 'DELETE' });
-		} else {
-			const name = forecast.name ?? prompt('Name this location', '') ?? '';
-			if (!name.trim()) return;
-			await fetch('/api/locations', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, lat: forecast.lat, lon: forecast.lon }) });
-			forecast = { ...forecast, name };
+			await loadLocations();
+			return;
 		}
+		// Search results arrive named; a map tap or My location gets a provisional name to edit.
+		const provisional = !forecast.name || forecast.name === 'My location';
+		const name = provisional ? (forecast.nearestStation ? `Near ${forecast.nearestStation.name}` : `${forecast.lat.toFixed(2)}, ${forecast.lon.toFixed(2)}`) : forecast.name!;
+		const r = await fetch('/api/locations', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, lat: forecast.lat, lon: forecast.lon }) });
+		if (!r.ok) return;
+		const { id } = (await r.json()) as { id: number };
+		cache[placeKey(forecast.lat, forecast.lon)] = { f: { ...forecast, name }, at: Date.now() };
+		forecast = { ...forecast, name };
 		await loadLocations();
+		if (provisional) {
+			manageFocus = id;
+			managing = true;
+		}
 	}
 
 	let searchTimer: ReturnType<typeof setTimeout>;
@@ -675,8 +833,15 @@
 			loadObs();
 			loadRadar();
 			await loadLocations();
+			let last: { lat: number; lon: number; name?: string } | null = null;
+			try {
+				last = JSON.parse(localStorage.getItem('aether:last') ?? 'null');
+			} catch {
+				last = null;
+			}
 			const home = locations.find((l) => l.isHome) ?? locations[0];
-			if (home) openPoint(home.lat, home.lon, home.name);
+			if (last && Number.isFinite(last.lat) && Number.isFinite(last.lon)) openPoint(last.lat, last.lon, last.name);
+			else if (home) openPoint(home.lat, home.lon, home.name);
 		})();
 
 		// Keep the map fresh without a reload.
@@ -685,6 +850,7 @@
 			loadLayer(layer);
 			loadSupport();
 			loadObs();
+			prefetchFavourites();
 		}, 15 * 60_000);
 		const radarRefresh = setInterval(loadRadar, 3 * 60_000);
 		return () => {
@@ -715,8 +881,10 @@
 		return 'Model forecast';
 	});
 	const windConv = $derived((v: number) => v * WIND_UNITS[windUnit].f);
-	const isSaved = $derived(!!forecast && locations.some((l) => Math.abs(l.lat - forecast!.lat) < 0.01 && Math.abs(l.lon - forecast!.lon) < 0.01));
+	const isSaved = $derived(!!forecast && locations.some((l) => sameSpot(l, forecast!)));
 </script>
+
+<svelte:window onkeydown={onKey} />
 
 <div class="app" style="--sheet-h: {mobile && panelOpen ? `var(--sheet-${sheet})` : '0px'}">
 	<div class="map" bind:this={mapEl}></div>
@@ -742,7 +910,7 @@
 		</div>
 		<nav class="places" aria-label="Saved locations">
 			{#each locations as l (l.id)}
-				<button onclick={() => { map?.flyTo({ center: [l.lon, l.lat], zoom: Math.max(map.getZoom(), 7), duration: 800 }); openPoint(l.lat, l.lon, l.name); }}>{l.name}</button>
+				<button class:active={activePlace === l.id} onclick={() => pickPlace(l.id)}>{l.name}</button>
 			{/each}
 		</nav>
 		<div class="prefs" class:collapsed={mobile}>
@@ -829,6 +997,35 @@
 			onclose={() => (panelOpen = false)}
 			onselect={selectFromPanel}
 			onsave={toggleSave}
+			places={placeChips}
+			{activePlace}
+			{locating}
+			onplace={pickPlace}
+			onlocate={locate}
+			onmanage={() => {
+				manageFocus = null;
+				managing = true;
+			}}
+			onstep={stepPlace}
+			direction={slideDir}
+		/>
+	{/if}
+	{#if managing}
+		<PlacesManager
+			{locations}
+			focusId={manageFocus}
+			onrename={renamePlace}
+			onhome={(id) => patchLocations({ id, home: true })}
+			onmove={movePlace}
+			onremove={removePlace}
+			onopen={(id) => {
+				managing = false;
+				pickPlace(id);
+			}}
+			onclose={() => {
+				managing = false;
+				manageFocus = null;
+			}}
 		/>
 	{/if}
 </div>
@@ -837,7 +1034,7 @@
 	.app {
 		position: fixed;
 		inset: 0;
-		--sheet-peek: 190px;
+		--sheet-peek: 232px;
 		--sheet-half: 52vh;
 		--sheet-full: 90vh;
 	}
@@ -997,6 +1194,11 @@
 		font-size: 0.88rem;
 		cursor: pointer;
 		white-space: nowrap;
+	}
+	.places button.active {
+		color: var(--ink);
+		background: var(--hover);
+		font-weight: 600;
 	}
 	.places button:hover {
 		background: var(--hover);

@@ -107,14 +107,28 @@ export function db(): Database.Database {
 	_db.pragma('synchronous = NORMAL');
 	_db.pragma('foreign_keys = ON');
 	_db.exec(SCHEMA);
+	migrate(_db);
 	seed(_db);
 	return _db;
+}
+
+/** Additive schema changes for databases created by older versions. */
+function migrate(d: Database.Database) {
+	const cols = (d.prepare('PRAGMA table_info(locations)').all() as { name: string }[]).map((c) => c.name);
+	if (!cols.includes('sort')) {
+		d.exec('ALTER TABLE locations ADD COLUMN sort INTEGER NOT NULL DEFAULT 0');
+		// Keep the old order: home first, then in the order they were added.
+		const rows = d.prepare('SELECT id FROM locations ORDER BY is_home DESC, id').all() as { id: number }[];
+		const set = d.prepare('UPDATE locations SET sort = ? WHERE id = ?');
+		rows.forEach((r, i) => set.run(i, r.id));
+	}
 }
 
 /** For tests: an isolated in-memory database. */
 export function useMemoryDb(): Database.Database {
 	_db = new Database(':memory:');
 	_db.exec(SCHEMA);
+	migrate(_db);
 	seed(_db);
 	return _db;
 }

@@ -8,6 +8,7 @@
 	import AccuracyTab from './AccuracyTab.svelte';
 	import SourcesTab from './SourcesTab.svelte';
 	import NowcastCard from './NowcastCard.svelte';
+	import PlacesStrip, { type PlaceChip } from './PlacesStrip.svelte';
 
 	let {
 		forecast,
@@ -22,7 +23,15 @@
 		onselect,
 		onsave,
 		sheet = 'half',
-		onsheet
+		onsheet,
+		places = [],
+		activePlace = null,
+		locating = false,
+		onplace,
+		onlocate,
+		onmanage,
+		onstep,
+		direction = 0
 	}: {
 		forecast: PointForecast | null;
 		loading: boolean;
@@ -38,7 +47,33 @@
 		/** Phone bottom-sheet height. Ignored on wider screens. */
 		sheet?: 'peek' | 'half' | 'full';
 		onsheet?: (s: 'peek' | 'half' | 'full') => void;
+		places?: PlaceChip[];
+		activePlace?: number | 'here' | null;
+		locating?: boolean;
+		onplace?: (id: number | 'here') => void;
+		onlocate?: () => void;
+		onmanage?: () => void;
+		/** Move to the previous (-1) or next (1) favourite. */
+		onstep?: (dir: -1 | 1) => void;
+		/** Direction of the last switch, for the slide. */
+		direction?: number;
 	} = $props();
+
+	// Horizontal swipe on the header or current conditions flicks between favourites.
+	let swipe: { x: number; y: number; t: number } | null = null;
+	function swipeDown(e: PointerEvent) {
+		if (e.pointerType === 'mouse' || !onstep) return;
+		swipe = { x: e.clientX, y: e.clientY, t: performance.now() };
+	}
+	function swipeUp(e: PointerEvent) {
+		if (!swipe) return;
+		const dx = e.clientX - swipe.x;
+		const dy = e.clientY - swipe.y;
+		const fast = performance.now() - swipe.t < 600;
+		swipe = null;
+		if (fast && Math.abs(dx) > 50 && Math.abs(dx) > 1.5 * Math.abs(dy)) onstep?.(dx < 0 ? 1 : -1);
+	}
+	const placeKey = $derived(forecast ? `${forecast.lat.toFixed(3)},${forecast.lon.toFixed(3)}` : '');
 
 	// Bottom-sheet handle: tap to cycle, drag up/down to grow/shrink.
 	const ORDER = ['peek', 'half', 'full'] as const;
@@ -94,8 +129,14 @@
 
 <aside class="panel sheet-{sheet}" class:expanded aria-label="Forecast panel">
 	<button class="handle" aria-label="Resize forecast sheet" onpointerdown={handleDown} onpointerup={handleUp}><span></span></button>
-	<header class="head">
-		<div class="place">
+	{#if onplace}
+		<PlacesStrip {places} active={activePlace} {locating} onpick={onplace} onlocate={() => onlocate?.()} onmanage={() => onmanage?.()} />
+	{/if}
+	<!-- Swipe is a touch shortcut; the places strip and [ ] keys do the same thing. -->
+	<!-- svelte-ignore a11y_no_static_element_interactions -->
+	<header class="head" onpointerdown={swipeDown} onpointerup={swipeUp} onpointercancel={() => (swipe = null)}>
+		{#key placeKey}
+		<div class="place" style="--from:{direction * 24}px">
 			<h2>{forecast?.name ?? (forecast ? `${forecast.lat.toFixed(3)}, ${forecast.lon.toFixed(3)}` : 'Forecast')}</h2>
 			{#if forecast}
 				<p class="sub">
@@ -104,6 +145,7 @@
 				</p>
 			{/if}
 		</div>
+		{/key}
 		<div class="head-actions">
 			{#if forecast}
 				<button class="icon-btn" onclick={onsave} aria-pressed={saved} title={saved ? 'Saved location' : 'Save this location'}>
@@ -134,7 +176,8 @@
 			<p class="msg">{loading ? 'Blending forecasts for this spot…' : 'Click anywhere on the map for a blended forecast.'}</p>
 		{:else if !expanded || tab === 'forecast'}
 			{#if cur}
-				<section class="now">
+				<!-- svelte-ignore a11y_no_static_element_interactions -->
+				<section class="now" onpointerdown={swipeDown} onpointerup={swipeUp} onpointercancel={() => (swipe = null)}>
 					<div class="now-main">
 						<WeatherIcon code={cur.code} night={night(cur.t)} size={56} />
 						<div class="reading">
@@ -269,6 +312,22 @@
 	.place {
 		flex: 1;
 		min-width: 0;
+		animation: slide-in 220ms ease-out;
+	}
+	@keyframes slide-in {
+		from {
+			opacity: 0.2;
+			transform: translateX(var(--from, 0));
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.place {
+			animation: none;
+		}
+	}
+	.head,
+	.now {
+		touch-action: pan-y;
 	}
 	h2 {
 		font-size: 1.2rem;
