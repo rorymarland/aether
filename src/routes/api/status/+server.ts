@@ -18,6 +18,7 @@ export const GET: RequestHandler = async () => {
 		usage,
 		budget: { openMeteo: config.openMeteo.dailyBudget, metOfficeSpot: config.metoffice.spotDailyBudget },
 		grid: { points: gridPoints().pts.length, step: config.grid.step, models: config.grid.models, estimatedCost: Math.round(estimateGridCost()) },
+		wide: config.wide.enabled ? { points: gridPoints('wide').pts.length, step: config.wide.step, models: config.wide.models, estimatedCost: Math.round(estimateGridCost('wide')) } : null,
 		models: config.point.models,
 		ensembles: config.point.ensembles,
 		keys: { metOfficeSpot: !!config.metoffice.spotKey, metOfficeObs: !!config.metoffice.obsKey, openMeteo: !!config.openMeteo.apiKey },

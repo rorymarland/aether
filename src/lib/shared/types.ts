@@ -211,3 +211,51 @@ export interface SavedLocation {
 	lon: number;
 	isHome: boolean;
 }
+
+export interface MarineHour {
+	t: number;
+	waveHeight?: number;
+	waveDir?: number;
+	wavePeriod?: number;
+	windWaveHeight?: number;
+	swellHeight?: number;
+	swellDir?: number;
+	swellPeriod?: number;
+	swellPeakPeriod?: number;
+	swell2Height?: number;
+	swell2Dir?: number;
+	swell2Period?: number;
+	sst?: number;
+	/** Knots. */
+	current?: number;
+	currentDir?: number;
+	/** Modelled sea level relative to mean sea level, m (includes tide and surge). */
+	seaLevel?: number;
+}
+
+export interface TideEvent {
+	t: number;
+	type: 'high' | 'low';
+	/** Metres: above chart datum for ADMIRALTY, relative to mean sea level when modelled. */
+	height: number;
+	approximate?: boolean;
+}
+
+export interface MarineForecast {
+	available: boolean;
+	/** Why there's no sea data (inland, or the service failed). */
+	reason?: string;
+	lat: number;
+	lon: number;
+	/** Where the marine model cell actually is, and how far from the requested point. */
+	cell?: { lat: number; lon: number; distKm: number };
+	hours: MarineHour[];
+	tides?: {
+		source: 'admiralty' | 'model';
+		station?: { id: string; name: string; distKm: number };
+		/** For ADMIRALTY: heights above chart datum. For the model: relative to mean sea level. */
+		datum: 'chart' | 'msl';
+		events: TideEvent[];
+	};
+	generatedAt: number;
+}

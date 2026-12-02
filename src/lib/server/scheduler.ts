@@ -4,6 +4,7 @@ import { config } from './config.ts';
 import { buildGrid, getGrid, gridMissing } from './grid.ts';
 import { refreshRadar } from './radar/index.ts';
 import { getPoint, getWarnings } from './point.ts';
+import { pruneSatellite } from './satellite.ts';
 import { collectObs, errorCount, log, migrateVerification, prune, recomputeSkill, runVerification, savedLocations, scorePending } from './verify.ts';
 
 const MIN = 60_000;
@@ -53,6 +54,12 @@ export function startScheduler() {
 	const cached = getGrid('temp');
 	const due = cached && gridMissing(cached) === 0 ? cached.generatedAt + config.grid.refreshMinutes * MIN - Date.now() : 0;
 	every('grid', config.grid.refreshMinutes, () => buildGrid(), Math.max(5_000, due));
+	if (config.wide.enabled) {
+		// After the UK grid, which matters more, and on its own cycle.
+		const w = getGrid('temp', 'wide');
+		const wdue = w && gridMissing(w) === 0 ? w.generatedAt + config.wide.refreshMinutes * MIN - Date.now() : 0;
+		every('grid-wide', config.wide.refreshMinutes, () => buildGrid('wide'), Math.max(90_000, wdue));
+	}
 	every('saved locations', config.point.refreshMinutes, () => refreshSavedLocations(), 15_000);
 	every('verification', config.verify.refreshMinutes, async () => {
 		await runVerification();
@@ -60,4 +67,5 @@ export function startScheduler() {
 		await refreshSavedLocations();
 	}, errorCount() > 0 ? 10 * MIN : 45_000);
 	every('prune', 24 * 60, async () => prune(), 60 * MIN);
+	every('satellite-prune', 60, () => pruneSatellite(), 10 * MIN);
 }

@@ -22,14 +22,16 @@ interface FieldGeometry {
 	fx: Float32Array;
 	fy: Float32Array;
 }
-let geomCache: FieldGeometry | null = null;
-let imgCache: { w: number; h: number; img: ImageData } | null = null;
+// Keyed per canvas: the UK and wide fields are drawn into different canvases every frame.
+const geomCache = new Map<string, FieldGeometry>();
+const imgCache = new WeakMap<HTMLCanvasElement, { w: number; h: number; img: ImageData }>();
 const lutCache = new Map<Scale['stops'], Uint8ClampedArray>();
 
 function geometry(field: Field, width: number): FieldGeometry {
 	const { west, east, south, north, nx, ny, step } = field.meta;
 	const key = `${west},${east},${south},${north},${nx},${ny},${width}`;
-	if (geomCache?.key === key) return geomCache;
+	const hit = geomCache.get(key);
+	if (hit) return hit;
 	const yS = mercY(south);
 	const yN = mercY(north);
 	const xSpan = ((east - west) * Math.PI * R) / 180;
@@ -56,8 +58,10 @@ function geometry(field: Field, width: number): FieldGeometry {
 			fy[i] = gy - y0;
 		}
 	}
-	geomCache = { key, width, height, idx, fx, fy };
-	return geomCache;
+	const geo = { key, width, height, idx, fx, fy };
+	if (geomCache.size > 4) geomCache.delete(geomCache.keys().next().value!);
+	geomCache.set(key, geo);
+	return geo;
 }
 
 function lutFor(stops: Scale['stops']): Uint8ClampedArray {
@@ -81,13 +85,46 @@ function lutFor(stops: Scale['stops']): Uint8ClampedArray {
  * lat/lon image would drift by tens of kilometres across the UK. Pixel→grid geometry is
  * computed once, so each frame is just four lookups and a blend per pixel.
  */
-export function renderFieldInto(canvas: HTMLCanvasElement, field: Field, ti: number, stops: Scale['stops'], width = isTouch ? 300 : 520) {
+export interface Blend {
+	/** The detailed grid's bounds, in degrees. */
+	rect: { west: number; south: number; east: number; north: number };
+	/** Width of the cross-fade inside the rectangle's edge, in degrees. */
+	featherDeg: number;
+	/** 'inner' fades this field out towards the edge; 'outer' cuts a matching hole in it. */
+	side: 'inner' | 'outer';
+}
+
+const maskCache = new Map<string, Uint8Array>();
+/** Per-pixel alpha (0–255) for cross-fading a detailed grid into the coarse one beneath. */
+function blendMask(field: Field, g: FieldGeometry, b: Blend): Uint8Array {
+	const key = `${g.key}|${b.side}|${b.featherDeg}|${b.rect.west},${b.rect.south},${b.rect.east},${b.rect.north}`;
+	const hit = maskCache.get(key);
+	if (hit) return hit;
+	const { west, south, step, nx } = field.meta;
+	const out = new Uint8Array(g.width * g.height);
+	for (let i = 0; i < out.length; i++) {
+		const k = g.idx[i];
+		if (k < 0) continue;
+		const lon = west + ((k % nx) + g.fx[i]) * step;
+		const lat = south + (Math.floor(k / nx) + g.fy[i]) * step;
+		const d = Math.min(lon - b.rect.west, b.rect.east - lon, lat - b.rect.south, b.rect.north - lat);
+		const inner = d <= 0 ? 0 : Math.min(1, d / b.featherDeg);
+		const a = b.side === 'inner' ? inner : 1 - inner;
+		out[i] = Math.round(a * 255);
+	}
+	if (maskCache.size > 6) maskCache.delete(maskCache.keys().next().value!);
+	maskCache.set(key, out);
+	return out;
+}
+
+export function renderFieldInto(canvas: HTMLCanvasElement, field: Field, ti: number, stops: Scale['stops'], width = isTouch ? 300 : 520, blend?: Blend) {
 	const g = geometry(field, width);
 	if (canvas.width !== g.width) canvas.width = g.width;
 	if (canvas.height !== g.height) canvas.height = g.height;
 	const ctx = canvas.getContext('2d')!;
-	if (!imgCache || imgCache.w !== g.width || imgCache.h !== g.height) imgCache = { w: g.width, h: g.height, img: ctx.createImageData(g.width, g.height) };
-	const data = imgCache.img.data;
+	let ic = imgCache.get(canvas);
+	if (!ic || ic.w !== g.width || ic.h !== g.height) imgCache.set(canvas, (ic = { w: g.width, h: g.height, img: ctx.createImageData(g.width, g.height) }));
+	const data = ic.img.data;
 	const px32 = new Uint32Array(data.buffer);
 	const lut32 = new Uint32Array(lutFor(stops).buffer);
 	const lo = stops[0][0];
@@ -128,7 +165,16 @@ export function renderFieldInto(canvas: HTMLCanvasElement, field: Field, ti: num
 		const q = (v - lo) * scale;
 		px32[i] = lut32[q <= 0 ? 0 : q >= 4095 ? 4095 : q | 0];
 	}
-	ctx.putImageData(imgCache.img, 0, 0);
+	if (blend) {
+		const m = blendMask(field, g, blend);
+		for (let i = 0; i < px32.length; i++) {
+			const a = m[i];
+			if (a === 255) continue;
+			const p = px32[i];
+			px32[i] = (p & 0x00ffffff) | ((((p >>> 24) * a) / 255) << 24);
+		}
+	}
+	ctx.putImageData(ic.img, 0, 0);
 }
 
 export function fieldCoords(field: Field): [[number, number], [number, number], [number, number], [number, number]] {

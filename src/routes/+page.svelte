@@ -3,8 +3,8 @@
 	import * as maplibregl from 'maplibre-gl';
 	import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 	import type { Map as MLMap, StyleSpecification, GeoJSONSource } from 'maplibre-gl';
-	import type { Observation, PointForecast, SavedLocation } from '#lib/shared/types.ts';
-	import { loadField, type Field, clearFieldCache } from '#lib/client/grid.ts';
+	import type { MarineForecast, Observation, PointForecast, SavedLocation } from '#lib/shared/types.ts';
+	import { loadField, mergeFields, type Field, clearFieldCache } from '#lib/client/grid.ts';
 	import { renderFieldInto, fieldCoords, isobars, WindParticles, isTouch } from '#lib/client/map/render.ts';
 	import { addTerrain, set3D, setTerrainVisible, setupTerrainProtocols, tuneBasemap } from '#lib/client/map/terrain.ts';
 	import { SCALES, DARK_CLOUD, WIND_UNITS, cssColour, temp, wind, fmtHour, ago, type WindUnit } from '#lib/client/scales.ts';
@@ -15,12 +15,16 @@
 	import type { PlaceChip } from '#lib/client/components/PlacesStrip.svelte';
 	import { solarElevation } from '#lib/shared/geo.ts';
 	import { RadarFrames, makeLut, RADAR_LEGEND, intensityWord, type RadarMeta } from '#lib/client/radar.ts';
+	import { loadSatMeta, registerSatProtocol, satTileUrl, type SatLayer, type SatMeta } from '#lib/client/satellite.ts';
 
-	type LayerId = 'radar' | 'temp' | 'precip' | 'windSpeed' | 'gust' | 'cloud' | 'pressure' | 'spread';
-	type FieldLayer = Exclude<LayerId, 'radar'>;
+	type LayerId = 'radar' | 'satellite' | 'temp' | 'precip' | 'windSpeed' | 'gust' | 'cloud' | 'pressure' | 'spread';
+	type FieldLayer = Exclude<LayerId, 'radar' | 'satellite'>;
+	/** The model field behind each layer: radar continues as model rain, satellite as model cloud. */
+	const fieldOf = (l: LayerId): FieldLayer => (l === 'radar' ? 'precip' : l === 'satellite' ? 'cloud' : l);
 	type Kind = 'obs' | 'interp' | 'nowcast' | 'model';
 	const LAYERS: { id: LayerId; label: string }[] = [
 		{ id: 'radar', label: 'Radar' },
+		{ id: 'satellite', label: 'Satellite' },
 		{ id: 'temp', label: 'Temperature' },
 		{ id: 'precip', label: 'Rain' },
 		{ id: 'windSpeed', label: 'Wind' },
@@ -57,6 +61,10 @@
 
 	// ---------- data ----------
 	let field = $state<Field | null>(null);
+	/** Coarse outer grid for the current layer, drawn underneath the UK field. */
+	let fieldWide: Field | null = null;
+	let wideCanvas: HTMLCanvasElement | null = null;
+	let lastWideKey = '';
 	let fieldU: Field | null = null;
 	let fieldV: Field | null = null;
 	let fieldP: Field | null = null;
@@ -68,9 +76,26 @@
 	let radarCanvas: HTMLCanvasElement | null = null;
 	let lut = makeLut(false);
 
+	// ---------- satellite ----------
+	let satMeta = $state<SatMeta | null>(null);
+	let satLayer = $state<SatLayer>('ir');
+	/** Frame times with a source on the map, for the current satellite layer and theme. */
+	let satSources: { key: string; frames: number[] } = { key: '', frames: [] };
+	let satShown = -1;
+	const satFrames = $derived.by(() => {
+		const f = satMeta?.layers[satLayer]?.frames ?? [];
+		// Phones get every other frame: half the tiles, still a smooth loop.
+		return isTouch ? f.filter((_, i) => (f.length - 1 - i) % 2 === 0) : f;
+	});
+
 	/** One timeline: radar frames (observed, interpolated, nowcast), then hourly model fields. */
 	const timeline = $derived.by((): { t: number; kind: Kind }[] => {
 		const model = (field?.times ?? []).map((t) => ({ t, kind: 'model' as Kind }));
+		if (layer === 'satellite' && satFrames.length) {
+			const end = satFrames[satFrames.length - 1];
+			// Observed imagery, then the blended model cloud forecast.
+			return [...satFrames.map((t) => ({ t, kind: 'obs' as Kind })), ...model.filter((m) => m.t > end + 30 * 60_000 && m.t <= end + 48 * 3600_000)];
+		}
 		if (layer !== 'radar' || !radarMeta?.available) return model;
 		const frames = radarMeta.frames.map((f) => ({ t: f.t, kind: f.kind as Kind }));
 		const end = frames[frames.length - 1]?.t ?? 0;
@@ -94,6 +119,27 @@
 	let manageFocus = $state<number | null>(null);
 	let slideDir = $state(0);
 	let pointSeq = 0;
+	let marine = $state<MarineForecast | null>(null);
+	const marineCache = new Map<string, { m: MarineForecast; at: number }>();
+	/** Sea state for the point, fetched alongside the forecast; null inland. */
+	async function loadMarine(lat: number, lon: number, seq: number) {
+		const key = placeKey(lat, lon);
+		const hit = marineCache.get(key);
+		if (hit && Date.now() - hit.at < 15 * 60_000) {
+			marine = hit.m.available ? hit.m : null;
+			return;
+		}
+		if (!hit) marine = null;
+		try {
+			const r = await fetch(`/api/marine?lat=${lat.toFixed(4)}&lon=${lon.toFixed(4)}`);
+			if (!r.ok) return;
+			const m: MarineForecast = await r.json();
+			marineCache.set(key, { m, at: Date.now() });
+			if (seq === pointSeq) marine = m.available ? m : null;
+		} catch {
+			/* sea data is optional */
+		}
+	}
 	let panelOpen = $state(true);
 	// Phones: the panel is a bottom sheet, and overlay options live in a menu.
 	let mobile = $state(false);
@@ -168,6 +214,24 @@
 			});
 			map.addLayer({ id: 'field', type: 'raster', source: 'field', paint: { 'raster-opacity': 0.72, 'raster-resampling': 'linear', 'raster-fade-duration': 0 } }, before);
 		}
+		if (!map.getSource('field-wide')) {
+			wideCanvas ??= document.createElement('canvas');
+			map.addSource('field-wide', {
+				type: 'canvas',
+				canvas: wideCanvas,
+				animate: false,
+				coordinates: [
+					[-30, 70],
+					[24, 70],
+					[24, 40],
+					[-30, 40]
+				]
+			});
+			map.addLayer(
+				{ id: 'field-wide', type: 'raster', source: 'field-wide', layout: { visibility: 'none' }, paint: { 'raster-opacity': 0.72, 'raster-resampling': 'linear', 'raster-fade-duration': 0 } },
+				'field'
+			);
+		}
 		if (!map.getSource('coast')) {
 			// Crisp coastline drawn above the field so land stays readable under any layer.
 			map.addSource('coast', { type: 'geojson', data: '/land-50m-europe.geojson' });
@@ -177,6 +241,8 @@
 			);
 		}
 		ensureRadarSource();
+		satSources = { key: '', frames: [] };
+		ensureSatSources();
 		if (!map.getSource('isobars')) {
 			map.addSource('isobars', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
 			map.addLayer(
@@ -271,6 +337,77 @@
 		);
 	}
 
+	/** One raster source per satellite frame; only the current one is opaque, so looping is instant. */
+	function ensureSatSources() {
+		if (!map || !satMeta?.available) return;
+		const style = satLayer === 'colour' ? 'raw' : theme;
+		const key = `${satLayer}|${style}|${satFrames.join(',')}`;
+		const exists = satSources.frames.length && map.getLayer(`sat-${satSources.frames[0]}`);
+		if (key === satSources.key && exists) return;
+		removeSatSources();
+		const before = map.getLayer('topo-hillshade-over') ? 'topo-hillshade-over' : map.getLayer('coast-overlay') ? 'coast-overlay' : firstSymbolId();
+		for (const t of satFrames) {
+			map.addSource(`sat-${t}`, {
+				type: 'raster',
+				tiles: [satTileUrl(satLayer, style, t)],
+				tileSize: 256,
+				maxzoom: satMeta.maxZoom,
+				attribution: satMeta.attribution
+			});
+			map.addLayer(
+				{ id: `sat-${t}`, type: 'raster', source: `sat-${t}`, layout: { visibility: layer === 'satellite' ? 'visible' : 'none' }, paint: { 'raster-opacity': 0, 'raster-fade-duration': 0, 'raster-resampling': 'linear' } },
+				before
+			);
+		}
+		satSources = { key, frames: [...satFrames] };
+		satShown = -1;
+	}
+	function removeSatSources() {
+		if (!map) return;
+		for (const t of satSources.frames) {
+			if (map.getLayer(`sat-${t}`)) map.removeLayer(`sat-${t}`);
+			if (map.getSource(`sat-${t}`)) map.removeSource(`sat-${t}`);
+		}
+		satSources = { key: '', frames: [] };
+		satShown = -1;
+	}
+	/** Show the satellite frame for the current timeline position; false when it's a model hour. */
+	function drawSatFrame(): boolean {
+		if (!map) return false;
+		const on = layer === 'satellite';
+		const entry = timeline[timeIndex];
+		const show = on && entry?.kind === 'obs' ? entry.t : -1;
+		for (const t of satSources.frames) {
+			const id = `sat-${t}`;
+			if (!map.getLayer(id)) continue;
+			map.setLayoutProperty(id, 'visibility', on ? 'visible' : 'none');
+		}
+		if (show !== satShown) {
+			if (satShown > 0 && map.getLayer(`sat-${satShown}`)) map.setPaintProperty(`sat-${satShown}`, 'raster-opacity', 0);
+			if (show > 0 && map.getLayer(`sat-${show}`)) map.setPaintProperty(`sat-${show}`, 'raster-opacity', satLayer === 'colour' ? 0.92 : 1);
+			satShown = show;
+		}
+		return show > 0;
+	}
+	async function loadSatellite() {
+		const m = await loadSatMeta();
+		if (!m?.available) return;
+		const keepT = times[timeIndex];
+		satMeta = m;
+		await Promise.resolve();
+		ensureSatSources();
+		if (layer === 'satellite') timeIndex = nearestIndex(keepT ?? Date.now());
+		scheduleDraw();
+	}
+	function setSatLayer(l: SatLayer) {
+		satLayer = l;
+		persist('sat', l);
+		queueMicrotask(() => {
+			ensureSatSources();
+			scheduleDraw(true);
+		});
+	}
+
 	let lastRadarDrawn = '';
 	/** Show the radar frame for the current timeline position (if it's a radar frame). */
 	function drawRadarFrame(): boolean {
@@ -305,7 +442,7 @@
 	const isobarCache = new Map<string, GeoJSON.FeatureCollection>();
 	let fieldCanvas: HTMLCanvasElement | null = null;
 	function scheduleDraw(force = false) {
-		if (force) lastFieldKey = lastIsobarKey = '';
+		if (force) lastFieldKey = lastIsobarKey = lastWideKey = '';
 		if (drawQueued) return;
 		drawQueued = true;
 		requestAnimationFrame(() => {
@@ -327,23 +464,49 @@
 	function drawField() {
 		if (!map || !field) return;
 		if (!map.getSource('field')) return;
+		const satOn = drawSatFrame();
+		if (satOn) {
+			for (const id of ['field', 'field-wide', 'radar']) if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', 'none');
+			return;
+		}
 		if (layer === 'radar') {
-			if (drawRadarFrame() && currentKind !== 'model') return;
+			if (drawRadarFrame() && currentKind !== 'model') {
+				if (map.getLayer('field-wide')) map.setLayoutProperty('field-wide', 'visibility', 'none');
+				return;
+			}
 		} else {
 			if (map.getLayer('radar')) map.setLayoutProperty('radar', 'visibility', 'none');
 			if (map.getLayer('field')) map.setLayoutProperty('field', 'visibility', 'visible');
 		}
-		const fl: FieldLayer = layer === 'radar' ? 'precip' : layer;
+		const fl: FieldLayer = fieldOf(layer);
 		// In radar mode the model segment uses the radar palette, so the hand-over is seamless.
 		const stops = layer === 'radar' ? RADAR_LEGEND.stops : fl === 'cloud' && theme === 'dark' ? DARK_CLOUD : SCALES[fl].stops;
-		const ti = field.timeIndex(times[timeIndex] ?? Date.now());
-		const key = `${fl}|${layer === 'radar'}|${theme}|${field.meta.generatedAt}|${ti}`;
+		const t = times[timeIndex] ?? Date.now();
+		drawWide(stops, t);
+		const ti = field.timeIndex(t);
+		const key = `${fl}|${layer === 'radar'}|${theme}|${field.meta.generatedAt}|${ti}|${!!fieldWide}`;
 		if (key === lastFieldKey) return;
 		lastFieldKey = key;
-		renderFieldInto(fieldCanvas!, field, ti, stops);
+		// With the outer grid underneath, fade the UK field's edges into it.
+		renderFieldInto(fieldCanvas!, field, ti, stops, undefined, fieldWide ? { rect: field.meta, featherDeg: 1.25, side: 'inner' } : undefined);
 		const src = map.getSource('field') as maplibregl.CanvasSource;
 		src.setCoordinates(fieldCoords(field));
 		refreshCanvasSource('field');
+	}
+
+	function drawWide(stops: (typeof SCALES)['temp']['stops'], t: number) {
+		if (!map?.getLayer('field-wide') || !wideCanvas) return;
+		const wi = fieldWide ? fieldWide.timeIndex(t) : -1;
+		const ok = !!fieldWide && Math.abs(fieldWide.times[wi] - t) <= 90 * 60_000;
+		map.setLayoutProperty('field-wide', 'visibility', ok ? 'visible' : 'none');
+		if (!ok) return;
+		const key = `${layer}|${theme}|${fieldWide!.meta.generatedAt}|${wi}|${field?.meta.generatedAt}`;
+		if (key === lastWideKey) return;
+		lastWideKey = key;
+		// A soft-edged hole where the detailed UK field is drawn, so the two never double up.
+		renderFieldInto(wideCanvas, fieldWide!, wi, stops, isTouch ? 260 : 420, field ? { rect: field.meta, featherDeg: 1.25, side: 'outer' } : undefined);
+		(map.getSource('field-wide') as maplibregl.CanvasSource).setCoordinates(fieldCoords(fieldWide!));
+		refreshCanvasSource('field-wide');
 	}
 
 	function drawIsobars() {
@@ -389,9 +552,13 @@
 	// ---------- loading ----------
 	async function loadLayer(id: LayerId, at?: number) {
 		const keepT = at ?? times[timeIndex];
-		const f = await loadField(id === 'radar' ? 'precip' : id);
+		const v = fieldOf(id);
+		// Model spread needs several models; the outer grid has one, so it stays UK-only.
+		const [f, w] = await Promise.all([loadField(v), v === 'spread' ? Promise.resolve(null) : loadField(v, false, 'wide')]);
 		gridMissing = !f;
 		if (!f) return;
+		fieldWide = w;
+		lastWideKey = '';
 		field = f;
 		await Promise.resolve();
 		timeIndex = nearestIndex(keepT ?? Date.now());
@@ -399,7 +566,20 @@
 	}
 
 	async function loadSupport() {
-		[fieldU, fieldV, fieldP] = await Promise.all([loadField('windU'), loadField('windV'), loadField('pressure')]);
+		const [u, v, p, wu, wv, wp] = await Promise.all([
+			loadField('windU'),
+			loadField('windV'),
+			loadField('pressure'),
+			loadField('windU', false, 'wide'),
+			loadField('windV', false, 'wide'),
+			loadField('pressure', false, 'wide')
+		]);
+		// Isobars and wind flow run across the whole area, detailed over the UK.
+		fieldU = mergeFields(u, wu);
+		fieldV = mergeFields(v, wv);
+		fieldP = mergeFields(p, wp);
+		isobarCache.clear();
+		lastIsobarKey = '';
 		if (particles) {
 			particles.setFields(fieldU, fieldV, fieldU?.timeIndex(times[timeIndex] ?? Date.now()) ?? 0);
 			applyVisibility();
@@ -466,6 +646,7 @@
 		pointError = null;
 		const seq = ++pointSeq;
 		const key = placeKey(lat, lon);
+		loadMarine(lat, lon, seq);
 		const hit = cache[key];
 		// Show a cached forecast straight away; refresh it underneath if it's getting old.
 		if (hit) {
@@ -687,7 +868,7 @@
 			// Radar frames are 5 minutes apart, so they play faster than hourly model frames.
 			playTimer = setInterval(() => {
 				timeIndex = (timeIndex + 1) % Math.max(1, times.length);
-			}, layer === 'radar' ? 170 : 450);
+			}, layer === 'radar' ? 170 : layer === 'satellite' ? 260 : 450);
 		}
 		return () => {
 			if (playTimer) clearInterval(playTimer);
@@ -704,7 +885,7 @@
 		const keepT = times[timeIndex] ?? Date.now();
 		layer = id;
 		persist('layer', id);
-		await loadLayer(id, keepT);
+		await loadLayer(id, id === 'satellite' && satFrames.length ? satFrames[satFrames.length - 1] : keepT);
 	}
 
 	async function setTheme(t: 'light' | 'dark') {
@@ -730,6 +911,7 @@
 		lut = makeLut(theme === 'dark');
 		windUnit = stored('wind', 'kmh') as WindUnit;
 		layer = stored('layer', 'radar') as LayerId;
+		satLayer = stored('sat', 'ir') === 'colour' ? 'colour' : 'ir';
 		showParticles = stored('particles', '1') === '1';
 		showIsobars = stored('isobars', '1') === '1';
 		showStations = stored('stations', '1') === '1';
@@ -738,6 +920,7 @@
 
 		maplibregl.setWorkerUrl(workerUrl);
 		setupTerrainProtocols(maplibregl as never);
+		registerSatProtocol(maplibregl as never);
 		(async () => {
 			const style = await styleFor(theme);
 			const m = new maplibregl.Map({
@@ -808,12 +991,18 @@
 					return;
 				}
 				if (!field) return;
-				const v = field.sample(e.lngLat.lng, e.lngLat.lat, field.timeIndex(times[timeIndex] ?? Date.now()));
+				const tt = times[timeIndex] ?? Date.now();
+				let v = field.sample(e.lngLat.lng, e.lngLat.lat, field.timeIndex(tt));
+				if (Number.isNaN(v) && fieldWide) v = fieldWide.sample(e.lngLat.lng, e.lngLat.lat, fieldWide.timeIndex(tt));
 				if (Number.isNaN(v)) {
 					hoverReadout = null;
 					return;
 				}
-				const fl: FieldLayer = layer === 'radar' ? 'precip' : layer;
+				if (layer === 'satellite' && currentKind === 'obs') {
+					hoverReadout = null;
+					return;
+				}
+				const fl: FieldLayer = fieldOf(layer);
 				const s = SCALES[fl];
 				const text =
 					fl === 'windSpeed' || fl === 'gust'
@@ -832,6 +1021,7 @@
 			loadSupport();
 			loadObs();
 			loadRadar();
+			loadSatellite();
 			await loadLocations();
 			let last: { lat: number; lon: number; name?: string } | null = null;
 			try {
@@ -852,7 +1042,10 @@
 			loadObs();
 			prefetchFavourites();
 		}, 15 * 60_000);
-		const radarRefresh = setInterval(loadRadar, 3 * 60_000);
+		const radarRefresh = setInterval(() => {
+			loadRadar();
+			loadSatellite();
+		}, 3 * 60_000);
 		return () => {
 			clearInterval(refresh);
 			clearInterval(radarRefresh);
@@ -867,11 +1060,15 @@
 	const legendScale = $derived(
 		layer === 'radar'
 			? { label: currentKind === 'model' ? 'Rain (model blend)' : 'Rain rate', unit: 'mm/h', legend: RADAR_LEGEND.ticks, stops: RADAR_LEGEND.stops }
-			: layer === 'cloud' && theme === 'dark'
+			: fieldOf(layer) === 'cloud' && theme === 'dark'
 				? { ...SCALES.cloud, stops: DARK_CLOUD }
-				: SCALES[layer]
+				: SCALES[fieldOf(layer)]
 	);
 	const frameCaption = $derived.by(() => {
+		if (layer === 'satellite' && satFrames.length) {
+			const e = timeline[timeIndex];
+			return e?.kind === 'obs' ? `Satellite, ${satLayer === 'ir' ? 'infrared' : 'colour'}` : 'Model cloud forecast';
+		}
 		if (layer !== 'radar' || !radarMeta?.available) return undefined;
 		const e = timeline[timeIndex];
 		if (!e) return undefined;
@@ -940,7 +1137,23 @@
 	{/if}
 
 	<div class="legend-wrap">
-		{#if field}
+		{#if layer === 'satellite' && currentKind === 'obs'}
+			<div class="sat-legend">
+				<div class="seg" role="group" aria-label="Satellite imagery">
+					<button class:active={satLayer === 'ir'} onclick={() => setSatLayer('ir')}>Infrared</button>
+					<button class:active={satLayer === 'colour'} onclick={() => setSatLayer('colour')}>Colour</button>
+				</div>
+				<p>
+					{satLayer === 'ir'
+						? 'Cloud seen in infrared, day and night. Darker, more solid cloud is colder and higher: fronts and shower clouds.'
+						: 'True colour by day; at night it switches to an infrared view.'}
+					Meteosat, about half an hour behind real time.
+				</p>
+			</div>
+		{:else if layer === 'satellite' && satMeta === null}
+			<p class="radar-note">Satellite imagery is loading.</p>
+		{/if}
+		{#if field && !(layer === 'satellite' && currentKind === 'obs')}
 			<Legend scale={legendScale} unit={layer === 'windSpeed' || layer === 'gust' ? WIND_UNITS[windUnit].label : legendScale.unit} convert={layer === 'windSpeed' || layer === 'gust' ? windConv : undefined} />
 		{/if}
 		{#if layer === 'radar' && radarMeta && !radarMeta.available}
@@ -957,6 +1170,12 @@
 			<label><input type="checkbox" bind:checked={showStations} onchange={() => persist('stations', showStations ? '1' : '0')} />Stations</label>
 			<label><input type="checkbox" bind:checked={showTerrain} onchange={() => persist('terrain', showTerrain ? '1' : '0')} />Terrain</label>
 			<label><input type="checkbox" bind:checked={show3D} onchange={() => { persist('3d', show3D ? '1' : '0'); if (map) set3D(map, show3D); }} />3D terrain</label>
+			<label class="units">Satellite
+				<select value={satLayer} onchange={(e) => setSatLayer((e.currentTarget as HTMLSelectElement).value as SatLayer)}>
+					<option value="ir">Infrared</option>
+					<option value="colour">Colour</option>
+				</select>
+			</label>
 			<label class="units">Wind units
 				<select bind:value={windUnit} onchange={() => persist('wind', windUnit)}>
 					{#each Object.entries(WIND_UNITS) as [k, u] (k)}<option value={k}>{u.label}</option>{/each}
@@ -1008,6 +1227,7 @@
 			}}
 			onstep={stepPlace}
 			direction={slideDir}
+			{marine}
 		/>
 	{/if}
 	{#if managing}
@@ -1247,6 +1467,39 @@
 		left: 12px;
 		bottom: 128px;
 		z-index: 4;
+	}
+	.sat-legend {
+		background: var(--surface);
+		border: 1px solid var(--rule);
+		border-radius: 12px;
+		padding: 8px 10px;
+		max-width: 280px;
+		box-shadow: var(--shadow);
+	}
+	.sat-legend p {
+		margin: 6px 0 0;
+		font-size: 0.78rem;
+		line-height: 1.4;
+		color: var(--ink-2);
+	}
+	.seg {
+		display: inline-flex;
+		border: 1px solid var(--rule-strong);
+		border-radius: 999px;
+		overflow: hidden;
+	}
+	.seg button {
+		border: 0;
+		background: none;
+		color: var(--ink-2);
+		font: inherit;
+		font-size: 0.8rem;
+		padding: 4px 11px;
+		cursor: pointer;
+	}
+	.seg button.active {
+		background: var(--accent);
+		color: white;
 	}
 	.radar-note {
 		margin: 6px 0 0;

@@ -9,6 +9,8 @@
 	import SourcesTab from './SourcesTab.svelte';
 	import NowcastCard from './NowcastCard.svelte';
 	import PlacesStrip, { type PlaceChip } from './PlacesStrip.svelte';
+	import SeaCard from './SeaCard.svelte';
+	import type { MarineForecast } from '#lib/shared/types.ts';
 
 	let {
 		forecast,
@@ -31,7 +33,8 @@
 		onlocate,
 		onmanage,
 		onstep,
-		direction = 0
+		direction = 0,
+		marine = null
 	}: {
 		forecast: PointForecast | null;
 		loading: boolean;
@@ -57,6 +60,8 @@
 		onstep?: (dir: -1 | 1) => void;
 		/** Direction of the last switch, for the slide. */
 		direction?: number;
+		/** Sea state when the point is at sea or on the coast. */
+		marine?: MarineForecast | null;
 	} = $props();
 
 	// Horizontal swipe on the header or current conditions flicks between favourites.
@@ -248,6 +253,10 @@
 					{/each}
 				</div>
 			</section>
+
+			{#if marine?.available}
+				<SeaCard {marine} {selected} {onselect} />
+			{/if}
 
 			<section>
 				<h3>Daily</h3>

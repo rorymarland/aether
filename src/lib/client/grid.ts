@@ -57,15 +57,80 @@ export class Field {
 	}
 }
 
-const cache = new Map<GridVar, Promise<Field | null>>();
+const cache = new Map<string, Promise<Field | null>>();
 
-export function loadField(v: GridVar, bust = false): Promise<Field | null> {
-	if (!bust && cache.has(v)) return cache.get(v)!;
-	const p = fetch(`/api/grid/${v}`)
+export function loadField(v: GridVar, bust = false, domain: 'uk' | 'wide' = 'uk'): Promise<Field | null> {
+	const key = `${domain}:${v}`;
+	if (!bust && cache.has(key)) return cache.get(key)!;
+	const p = fetch(`/api/grid/${v}${domain === 'uk' ? '' : `?domain=${domain}`}`)
 		.then(async (r) => (r.ok ? new Field(await r.json()) : null))
 		.catch(() => null);
-	cache.set(v, p);
+	cache.set(key, p);
 	return p;
+}
+
+/**
+ * One field covering the wide area at the UK grid's spacing: UK values inside the UK grid,
+ * the coarse outer grid (bilinearly interpolated) outside, feathered across `feather` degrees
+ * at the join so isobars and wind flow run smoothly from the Atlantic onto the detailed grid.
+ * Times are the UK grid's; outer values are matched to the nearest outer hour.
+ */
+export function mergeFields(uk: Field | null, wide: Field | null, feather = 1.5): Field | null {
+	if (!uk || !wide) return uk ?? null;
+	const u = uk.meta;
+	const w = wide.meta;
+	const step = u.step;
+	// Snap the outer bounds to the UK lattice so UK points land exactly on merged points.
+	const west = u.west - Math.floor((u.west - w.west) / step) * step;
+	const south = u.south - Math.floor((u.south - w.south) / step) * step;
+	const east = u.east + Math.floor((w.east - u.east) / step) * step;
+	const north = u.north + Math.floor((w.north - u.north) / step) * step;
+	const nx = Math.round((east - west) / step) + 1;
+	const ny = Math.round((north - south) / step) + 1;
+	const N = nx * ny;
+	const times = u.times;
+	const values = new Float32Array(times.length * N).fill(NaN);
+	const ox = Math.round((u.west - west) / step);
+	const oy = Math.round((u.south - south) / step);
+	// Weight of the UK value at each merged point: 1 well inside, falling to 0 at its edge.
+	const wUk = new Float32Array(N);
+	for (let y = 0; y < ny; y++)
+		for (let x = 0; x < nx; x++) {
+			const ux = x - ox;
+			const uy = y - oy;
+			if (ux < 0 || uy < 0 || ux >= u.nx || uy >= u.ny) continue;
+			const edge = Math.min(ux, uy, u.nx - 1 - ux, u.ny - 1 - uy) * step;
+			wUk[y * nx + x] = Math.min(1, edge / feather);
+		}
+	for (let ti = 0; ti < times.length; ti++) {
+		const t = times[ti];
+		const wi = wide.timeIndex(t);
+		const wOk = Math.abs(w.times[wi] - t) <= 90 * 60_000;
+		const uSlice = uk.slice(ti);
+		const base = ti * N;
+		for (let y = 0; y < ny; y++) {
+			const lat = south + y * step;
+			for (let x = 0; x < nx; x++) {
+				const k = y * nx + x;
+				const a = wUk[k];
+				let uv = NaN;
+				if (a > 0) uv = uSlice[(y - oy) * u.nx + (x - ox)];
+				if (a >= 1 && uv === uv) {
+					values[base + k] = uv;
+					continue;
+				}
+				const wv = wOk ? wide.sample(west + x * step, lat, wi) : NaN;
+				if (uv !== uv) values[base + k] = wv;
+				else if (wv !== wv) values[base + k] = uv;
+				else values[base + k] = a * uv + (1 - a) * wv;
+			}
+		}
+	}
+	const meta = { ...u, west, south, east, north, nx, ny, generatedAt: Math.max(u.generatedAt, w.generatedAt) };
+	const f = Object.create(Field.prototype) as Field;
+	f.meta = meta;
+	f.values = values;
+	return f;
 }
 
 export function clearFieldCache() {

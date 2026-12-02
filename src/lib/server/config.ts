@@ -26,6 +26,10 @@ function bool(name: string, fallback: boolean): boolean {
 	return ['1', 'true', 'yes', 'on'].includes(v.toLowerCase());
 }
 
+const wideBox = list('AETHER_WIDE_BBOX', ['-30', '40', '24', '70']).map(Number);
+if (wideBox.length !== 4 || wideBox.some((n) => !Number.isFinite(n))) {
+	throw new Error('AETHER_WIDE_BBOX must be "west,south,east,north"');
+}
 const bbox = list('AETHER_GRID_BBOX', ['-11', '49.5', '2.5', '61']).map(Number);
 if (bbox.length !== 4 || bbox.some((n) => !Number.isFinite(n))) {
 	throw new Error('AETHER_GRID_BBOX must be "west,south,east,north"');
@@ -54,6 +58,24 @@ export const config = {
 		hours: num('AETHER_GRID_HOURS', 72),
 		models: list('AETHER_GRID_MODELS', ['ukmo_global_deterministic_10km', 'ecmwf_ifs025']),
 		refreshMinutes: num('AETHER_GRID_REFRESH_MIN', 360)
+	},
+
+	/**
+	 * Coarse outer grid for weather heading towards the UK: roughly 1,000 miles in every
+	 * direction, one model, every 2°. Drawn underneath the detailed UK grid.
+	 */
+	wide: {
+		enabled: str('AETHER_WIDE_ENABLED', '1') !== '0',
+		west: wideBox[0],
+		south: wideBox[1],
+		east: wideBox[2],
+		north: wideBox[3],
+		step: num('AETHER_WIDE_STEP', 2),
+		hours: num('AETHER_WIDE_HOURS', num('AETHER_GRID_HOURS', 72)),
+		models: list('AETHER_WIDE_MODELS', ['ecmwf_ifs025']),
+		refreshMinutes: num('AETHER_WIDE_REFRESH_MIN', 360),
+		/** Open-Meteo calls to keep in hand for point forecasts before building it. */
+		reserve: num('AETHER_WIDE_RESERVE', 1500)
 	},
 
 	point: {
@@ -107,6 +129,15 @@ export const config = {
 		obsKey: str('METOFFICE_OBS_API_KEY', ''),
 		obsUrl: 'https://data.hub.api.metoffice.gov.uk/observation-land/1',
 		warningsRegion: str('METOFFICE_WARNINGS_REGION', 'UK')
+	},
+
+	marine: {
+		url: 'https://marine-api.open-meteo.com/v1/marine',
+		/** Free ADMIRALTY UK Tidal API (Discovery) key for official tide times; optional. */
+		admiraltyKey: str('ADMIRALTY_API_KEY', ''),
+		admiraltyUrl: str('ADMIRALTY_API_URL', 'https://admiraltyapi.azure-api.net/uktidalapi/api/V1'),
+		/** How far the nearest sea cell may be from a tapped point for it to count as coastal. */
+		coastKm: num('AETHER_MARINE_COAST_KM', 12)
 	},
 
 	metar: {

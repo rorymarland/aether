@@ -43,6 +43,9 @@ An honest caveat: beating any *raw* model is the expected outcome. Beating the M
 | [NOAA Aviation Weather Center](https://aviationweather.gov/data/api/) | METAR observations | None | Default verification truth |
 | Met Office warnings RSS | National Severe Weather Warnings | None | Shown in the panel |
 | [Met Office UK radar](https://registry.opendata.aws/met-office-uk-radar-observations/) (AWS Open Data) | 1 km rain-rate composite every 15 min | None | CC BY-SA 4.0. Drives the radar layer and nowcast |
+| [EUMETSAT EUMETView](https://view.eumetsat.int/) | Meteosat Third Generation imagery (infrared, GeoColour), every 10 min | None | Public WMS, no fees. Proxied and cached by Aether |
+| [Open-Meteo Marine](https://open-meteo.com/en/docs/marine-weather-api) | Waves, swell, sea temperature, currents, modelled sea level | None | Counts against the Open-Meteo budget. Not for navigation |
+| [ADMIRALTY UK Tidal API](https://developer.admiralty.co.uk/) (Discovery) | High and low water for 600+ UK ports | Free key | Optional; otherwise tides are estimated from modelled sea level |
 | [OpenFreeMap](https://openfreemap.org/) | Basemap | None | Falls back to a bundled Natural Earth coastline |
 
 Models currently requested: Met Office UKV and Global, ECMWF IFS and AIFS, DWD ICON-D2/EU/Global, KNMI and DMI HARMONIE, Météo-France ARPEGE and AROME HD, NOAA GFS, GraphCast, CMC GEM, JMA GSM, BOM ACCESS-G, CMA GRAPES. Models outside their domain for a point are dropped automatically, and any model id Open-Meteo retires is skipped rather than breaking the request.
@@ -82,7 +85,10 @@ All settings are environment variables; see [`.env.example`](.env.example) for t
 | `METOFFICE_SPOT_API_KEY` | | Enables Met Office Global Spot |
 | `AETHER_GRID_BBOX` | `-11,49.5,2.5,61` | Map field region (UK & Ireland) |
 | `AETHER_GRID_STEP` | `0.5` | Grid spacing in degrees; cost scales with point count |
-| `AETHER_GRID_MODELS` | UKMO Global, ECMWF IFS, ICON Global | Models blended for map fields |
+| `AETHER_GRID_MODELS` | UKMO Global, ECMWF IFS | Models blended for map fields |
+| `AETHER_WIDE_ENABLED` | `1` | Coarse outer grid (ECMWF, 2°) about 1,000 miles around the UK, drawn under the UK field |
+| `AETHER_WIDE_BBOX` | `-30,40,24,70` | Outer grid region |
+| `ADMIRALTY_API_KEY` | | Official tide times in the sea panel |
 | `AETHER_VERIFY_ICAO` | nearest to saved locations | Explicit METAR stations for scoring |
 | `OPEN_METEO_DAILY_BUDGET` | 9000 | Soft cap; the grid skips a refresh rather than exceed it |
 
@@ -93,7 +99,9 @@ The **Sources** tab shows today's estimated API usage against these budgets and 
 | Endpoint | Returns |
 |---|---|
 | `GET /api/point?lat=&lon=` | Blended hourly and daily forecast with percentiles, per-model series, weights |
-| `GET /api/grid/{temp,precip,windSpeed,gust,cloud,pressure,windU,windV,spread}` | Blended map field, int16 base64 |
+| `GET /api/grid/{temp,precip,windSpeed,gust,cloud,pressure,windU,windV,spread}[?domain=wide]` | Blended map field, int16 base64; `domain=wide` for the outer grid |
+| `GET /api/marine?lat=&lon=` | Waves, swell, sea temperature, currents and tide times for a coastal or sea point |
+| `GET /api/sat` | Latest Meteosat image times; tiles at `/api/sat/tile/{ir,colour}/{t}/{z}/{x}/{y}` |
 | `GET /api/obs` | Latest METAR observations |
 | `GET /api/skill` | Verification statistics by model, variable and lead day |
 | `GET /api/status` | Source health, API usage, counts |
@@ -117,4 +125,4 @@ Stack: SvelteKit 3 + TypeScript, better-sqlite3, h5wasm, proj4, MapLibre GL, d3-
 
 ## Licence and attribution
 
-Source code: [PolyForm Noncommercial 1.0.0](LICENSE). Weather data remains under its providers' terms: Open-Meteo and MET Norway data are CC BY 4.0; Met Office data under the DataHub terms; radar contains Met Office data © Crown copyright, CC BY-SA 4.0 (Aether's derived radar frames are under the same licence); basemap © OpenFreeMap, © OpenStreetMap contributors; coastline from Natural Earth (public domain).
+Source code: [PolyForm Noncommercial 1.0.0](LICENSE). Weather data remains under its providers' terms: Open-Meteo and MET Norway data are CC BY 4.0; Met Office data under the DataHub terms; radar contains Met Office data © Crown copyright, CC BY-SA 4.0 (Aether's derived radar frames are under the same licence); satellite imagery contains modified EUMETSAT Meteosat data; tide predictions © Crown copyright, UK Hydrographic Office (when the ADMIRALTY key is used); basemap © OpenFreeMap, © OpenStreetMap contributors; coastline from Natural Earth (public domain).

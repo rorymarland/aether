@@ -30,11 +30,27 @@ const ENC: Record<GridVar, { scale: number; offset: number }> = {
 	spread: { scale: 0.01, offset: 0 }
 };
 
-let memo: Map<GridVar, GridPayload> | null = null;
-let building: Promise<void> | null = null;
+export type Domain = 'uk' | 'wide';
+interface DomainSpec {
+	west: number;
+	south: number;
+	east: number;
+	north: number;
+	step: number;
+	hours: number;
+	models: string[];
+	refreshMinutes: number;
+}
+const spec = (d: Domain): DomainSpec => (d === 'wide' ? config.wide : config.grid);
+const kvKey = (d: Domain, v: GridVar) => (d === 'uk' ? `grid:${v}` : `grid-${d}:${v}`);
+const sourceId = (d: Domain) => (d === 'uk' ? 'grid' : `grid-${d}`);
+const sourceLabel = (d: Domain) => (d === 'uk' ? 'Map grid' : 'Wide-area map grid');
 
-export function gridPoints() {
-	const g = config.grid;
+const memo = new Map<Domain, Map<GridVar, GridPayload>>();
+const building = new Map<Domain, Promise<void>>();
+
+export function gridPoints(domain: Domain = 'uk') {
+	const g = spec(domain);
 	const nx = Math.round((g.east - g.west) / g.step) + 1;
 	const ny = Math.round((g.north - g.south) / g.step) + 1;
 	const pts: { lat: number; lon: number }[] = [];
@@ -42,10 +58,11 @@ export function gridPoints() {
 	return { nx, ny, pts };
 }
 
-export function estimateGridCost(): number {
-	const { pts } = gridPoints();
-	const days = Math.ceil(config.grid.hours / 24) + 1;
-	return pts.length * Math.max(1, (GRID_VARS.length * config.grid.models.length) / 10) * Math.max(1, days / 14);
+export function estimateGridCost(domain: Domain = 'uk'): number {
+	const { pts } = gridPoints(domain);
+	const g = spec(domain);
+	const days = Math.ceil(g.hours / 24) + 1;
+	return pts.length * Math.max(1, (GRID_VARS.length * g.models.length) / 10) * Math.max(1, days / 14);
 }
 
 function encode(values: Float32Array, v: GridVar): string {
@@ -58,28 +75,34 @@ function encode(values: Float32Array, v: GridVar): string {
 	return Buffer.from(out.buffer).toString('base64');
 }
 
-export async function buildGrid(): Promise<void> {
-	if (building) return building;
-	building = (async () => {
-		const cost = estimateGridCost();
-		if (!config.mock && budgetLeft() < cost) {
-			markSource('grid', 'Map grid', false, `skipped: estimated ${Math.round(cost)} calls exceeds remaining Open-Meteo budget`);
-			log('grid: skipped, over budget');
+export async function buildGrid(domain: Domain = 'uk'): Promise<void> {
+	const running = building.get(domain);
+	if (running) return running;
+	const g = spec(domain);
+	const id = sourceId(domain);
+	const label = sourceLabel(domain);
+	const p = (async () => {
+		const cost = estimateGridCost(domain);
+		// The wide grid is a nice-to-have: never let it eat the budget point forecasts need.
+		const reserve = domain === 'wide' ? config.wide.reserve : 0;
+		if (!config.mock && budgetLeft() < cost + reserve) {
+			markSource(id, label, false, `skipped: estimated ${Math.round(cost)} calls exceeds remaining Open-Meteo budget`);
+			log(`grid ${domain}: skipped, over budget`);
 			return;
 		}
 		const t0 = Date.now();
-		const { nx, ny, pts } = gridPoints();
-		const models = config.grid.models;
-		const series = await src.grid(pts, models, GRID_VARS, config.grid.hours);
+		const { nx, ny, pts } = gridPoints(domain);
+		const models = g.models;
+		const series = await src.grid(pts, models, GRID_VARS, g.hours);
 		const missing = series.filter((s) => !s || s.length === 0).length;
 		if (missing > 0) {
-			log(`grid: ${missing} of ${pts.length} points came back empty`);
+			log(`grid ${domain}: ${missing} of ${pts.length} points came back empty`);
 			// Retry soon, and only replace the current grid if this one is at least as complete.
 			if (missing / pts.length > 0.02) {
-				setTimeout(() => buildGrid().catch(() => {}), 10 * 60_000).unref?.();
-				const prev = getGrid('temp');
+				setTimeout(() => buildGrid(domain).catch(() => {}), 10 * 60_000).unref?.();
+				const prev = getGrid('temp', domain);
 				if (prev && gridMissing(prev) <= missing) {
-					markSource('grid', 'Map grid', false, `${missing} of ${pts.length} points failed; kept the previous grid, retrying in 10 min`);
+					markSource(id, label, false, `${missing} of ${pts.length} points failed; kept the previous grid, retrying in 10 min`);
 					return;
 				}
 			}
@@ -87,7 +110,7 @@ export async function buildGrid(): Promise<void> {
 		const now = Date.now();
 		const start = Math.floor(now / HOUR) * HOUR;
 		const times: number[] = [];
-		for (let t = start; t < start + config.grid.hours * HOUR; t += HOUR) times.push(t);
+		for (let t = start; t < start + g.hours * HOUR; t += HOUR) times.push(t);
 
 		const nT = times.length;
 		const N = nx * ny;
@@ -100,7 +123,7 @@ export async function buildGrid(): Promise<void> {
 		for (const m of models) gridFam.set(modelInfo(m).family, (gridFam.get(modelInfo(m).family) ?? 0) + 1);
 		const factor = new Map<string, number>();
 		for (const v of ['temp', 'precip', 'windSpeed', 'gust', 'cloud', 'pressure'] as const)
-			for (let d = 0; d <= Math.ceil(config.grid.hours / 24); d++) {
+			for (let d = 0; d <= Math.ceil(g.hours / 24); d++) {
 				const base = models.map((m) => modelSkill(m, v, d).weight / Math.sqrt(gridFam.get(modelInfo(m).family) ?? 1));
 				const nw = applyLearned(models, base, learnedFor(v, d));
 				models.forEach((m, i) => factor.set(`${m}|${v}|${d}`, base[i] > 0 ? nw[i] / base[i] : 1));
@@ -164,11 +187,11 @@ export async function buildGrid(): Promise<void> {
 		}
 
 		const meta: GridMeta = {
-			west: config.grid.west,
-			south: config.grid.south,
-			east: config.grid.east,
-			north: config.grid.north,
-			step: config.grid.step,
+			west: g.west,
+			south: g.south,
+			east: g.east,
+			north: g.north,
+			step: g.step,
 			nx,
 			ny,
 			times,
@@ -179,13 +202,14 @@ export async function buildGrid(): Promise<void> {
 		for (const v of GRID_OUT) {
 			const payload: GridPayload = { ...meta, var: v, ...ENC[v], data: encode(fields.get(v)!, v) };
 			next.set(v, payload);
-			kvSet(`grid:${v}`, payload, 2 * config.grid.refreshMinutes * 60_000 + DAY);
+			kvSet(kvKey(domain, v), payload, 2 * g.refreshMinutes * 60_000 + DAY);
 		}
-		memo = next;
-		markSource('grid', 'Map grid', usedModels.size > 0, usedModels.size ? undefined : 'no model data', `${N} points × ${usedModels.size} models`);
-		log(`grid: ${N} points, ${usedModels.size} models, ${nT} hours in ${Date.now() - t0} ms`);
-	})().finally(() => (building = null));
-	return building;
+		memo.set(domain, next);
+		markSource(id, label, usedModels.size > 0, usedModels.size ? undefined : 'no model data', `${N} points × ${usedModels.size} models`);
+		log(`grid ${domain}: ${N} points, ${usedModels.size} models, ${nT} hours in ${Date.now() - t0} ms`);
+	})().finally(() => building.delete(domain));
+	building.set(domain, p);
+	return p;
 }
 
 /** Number of grid points with no data in the first time step. */
@@ -197,8 +221,9 @@ export function gridMissing(p: GridPayload): number {
 	return c;
 }
 
-export function getGrid(v: GridVar): GridPayload | null {
-	if (memo?.has(v)) return memo.get(v)!;
-	const c = kvGet<GridPayload>(`grid:${v}`, true);
+export function getGrid(v: GridVar, domain: Domain = 'uk'): GridPayload | null {
+	const m = memo.get(domain);
+	if (m?.has(v)) return m.get(v)!;
+	const c = kvGet<GridPayload>(kvKey(domain, v), true);
 	return c?.value ?? null;
 }
