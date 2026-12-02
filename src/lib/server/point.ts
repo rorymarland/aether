@@ -3,7 +3,8 @@ import { config } from './config.ts';
 import { kvGet, kvSet, sourceStatuses } from './db.ts';
 import * as src from './sources/index.ts';
 import { ENS_VARS, OM_VARS } from './sources/openmeteo.ts';
-import { blend } from './blend/blend.ts';
+import { blend, deriveCode } from './blend/blend.ts';
+import { radarPoint } from './radar/index.ts';
 import { ensembleInfo, modelInfo } from '#lib/shared/models.ts';
 import type { PointForecast, Series, VarKey, Warning } from '#lib/shared/types.ts';
 import { nearestStation, log } from './verify.ts';
@@ -44,7 +45,7 @@ export async function getPoint(lat: number, lon: number, opts: PointOpts = {}): 
 	const key = `point:${pointKey(lat, lon)}`;
 	if (!opts.force) {
 		const cached = kvGet<PointForecast>(key);
-		if (cached) return { ...cached.value, name: opts.name ?? cached.value.name };
+		if (cached) return withNowcast({ ...cached.value, name: opts.name ?? cached.value.name });
 	}
 	const running = inflight.get(key);
 	if (running) return running;
@@ -56,7 +57,56 @@ export async function getPoint(lat: number, lon: number, opts: PointOpts = {}): 
 		})
 		.finally(() => inflight.delete(key));
 	inflight.set(key, p);
-	return p;
+	return p.then(withNowcast);
+}
+
+const MIN_MS = 60_000;
+
+/**
+ * Blend the radar nowcast into the first couple of hours of rain. Radar extrapolation beats
+ * every model for the next hour or so, then loses to them as showers grow and decay, so its
+ * weight falls linearly from 1 at the latest scan to 0 at 150 minutes. Applied at request time,
+ * so a cached forecast always gets the newest radar.
+ */
+export function withNowcast(f: PointForecast): PointForecast {
+	const r = radarPoint(f.lat, f.lon);
+	if (!r || !r.coverage) return f;
+	const pts = [
+		...r.observed.filter((o) => o.rate !== null && o.t <= r.latestObservation).map((o) => ({ t: o.t, p: o.rate! >= 0.1 ? 1 : 0, rate: o.rate!, p90: o.rate! })),
+		...r.nowcast.filter((n) => n.lead > 0 && Number.isFinite(n.p)).map((n) => ({ t: n.t, p: n.p, rate: n.mean, p90: n.p90 }))
+	];
+	if (!pts.length) return f;
+	const last = r.latestObservation + (r.nowcast[r.nowcast.length - 1]?.lead ?? 0) * MIN_MS;
+	const hours = f.hours.map((h) => {
+		// Hourly rain is the total for the hour ending at h.t.
+		const win = pts.filter((p) => p.t > h.t - 60 * MIN_MS && p.t <= h.t);
+		if (!win.length || h.t - 60 * MIN_MS > last) return h;
+		const lead = (h.t - r.latestObservation) / MIN_MS;
+		const w = Math.max(0, Math.min(1, 1 - lead / 150));
+		if (w <= 0) return h;
+		const pNc = Math.max(...win.map((p) => p.p));
+		const amt = win.reduce((a, p) => a + p.rate, 0) / win.length;
+		const amt90 = win.reduce((a, p) => a + p.p90, 0) / win.length;
+		const out = { ...h, nowcast: true };
+		out.pop = Math.round(w * 100 * pNc + (1 - w) * (h.pop ?? 0));
+		if (h.precip) {
+			const mean = w * amt + (1 - w) * h.precip.mean;
+			const p50 = w * amt + (1 - w) * h.precip.p50;
+			const p90 = w * amt90 + (1 - w) * h.precip.p90;
+			out.precip = {
+				mean: Math.round(mean * 100) / 100,
+				p10: Math.min(h.precip.p10, p50),
+				p25: Math.min(h.precip.p25, p50),
+				p50: Math.round(p50 * 100) / 100,
+				p75: Math.round(Math.max(p50, (p50 + p90) / 2) * 100) / 100,
+				p90: Math.round(Math.max(p50, p90) * 100) / 100
+			};
+		}
+		const old = h.code ?? 0;
+		out.code = deriveCode(out, old >= 95 ? 1 : 0, old >= 80 && old <= 86 ? 1 : 0);
+		return out;
+	});
+	return { ...f, hours };
 }
 
 async function build(lat: number, lon: number, opts: PointOpts): Promise<PointForecast> {

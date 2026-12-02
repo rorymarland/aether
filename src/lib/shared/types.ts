@@ -74,6 +74,8 @@ export interface BlendedHour {
 	code?: number;
 	/** 0–100, how much the inputs agree for this hour. */
 	confidence: number;
+	/** True when rain for this hour includes the radar nowcast. */
+	nowcast?: boolean;
 	/** Number of deterministic models and ensemble members that contributed. */
 	nModels: number;
 	nMembers: number;

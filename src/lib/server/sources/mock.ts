@@ -328,7 +328,7 @@ function mockOb(id: string, name: string, lat: number, lon: number, t: number): 
 		dewpoint: Math.round(s.dewpoint + n('d', 0.4)),
 		windSpeed: Math.max(0, Math.round((s.windSpeed + n('w', 3)) / 1.852) * 1.852),
 		windDir: Math.round(s.windDir / 10) * 10,
-		gust: s.gust > s.windSpeed + 18 ? s.gust : s.windSpeed,
+		gust: s.gust > s.windSpeed + 18 ? s.gust : undefined,
 		pressure: Math.round(s.pressure + n('p', 0.3)),
 		visibility: s.visibility > 9999 ? 10000 : s.visibility,
 		cloud: s.cloud > 90 ? 100 : s.cloud > 60 ? 75 : s.cloud > 30 ? 44 : s.cloud > 8 ? 19 : 0,

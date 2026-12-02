@@ -6,10 +6,11 @@
 //  * MET Norway, Met Office Spot and Aether's own blend have no such archive, so we snapshot
 //    their forecasts at verification stations ("pending") and score them once the time passes.
 import { config } from './config.ts';
-import { db, kvSet } from './db.ts';
+import { db, kvGet, kvSet } from './db.ts';
 import * as src from './sources/index.ts';
-import { VERIFY_VARS } from './sources/openmeteo.ts';
-import { computeSkill, setSkillTable, type AggRow } from './blend/skill.ts';
+import { VERIFY_FETCH, VERIFY_VARS } from './sources/openmeteo.ts';
+import { BIAS_CORRECTED, computeSkill, setLearned, setSkillTable, type AggRow, type LearnedBlend, type SkillVar } from './blend/skill.ts';
+import { fitStack } from './blend/stack.ts';
 import { blend } from './blend/blend.ts';
 import { DET_MODELS, modelInfo } from '#lib/shared/models.ts';
 import type { Observation, Series, SkillRow, VarKey } from '#lib/shared/types.ts';
@@ -134,7 +135,21 @@ const insErr = () =>
 /** Score Open-Meteo models at one station using the Previous Runs API. */
 export async function scoreModelsAt(station: Station, pastDays: number): Promise<number> {
 	const models = config.point.models.filter((m) => !m.startsWith('metno') && !m.startsWith('metoffice'));
-	const recs = await src.previousRuns(station.lat, station.lon, models, VERIFY_VARS, pastDays);
+	const raw = await src.previousRuns(station.lat, station.lon, models, VERIFY_FETCH, pastDays);
+	// Derive "cloud" (max of low and mid) from the layer forecasts.
+	const layers = new Map<string, { low?: number; mid?: number; model: string; leadDay: number; t: number }>();
+	const recs = raw.filter((r) => {
+		if (r.var !== 'cloudLow' && r.var !== 'cloudMid') return true;
+		const k = `${r.model}|${r.leadDay}|${r.t}`;
+		const e = layers.get(k) ?? { model: r.model, leadDay: r.leadDay, t: r.t };
+		if (r.var === 'cloudLow') e.low = r.value;
+		else e.mid = r.value;
+		layers.set(k, e);
+		return false;
+	});
+	for (const e of layers.values()) {
+		if (e.low !== undefined && e.mid !== undefined) recs.push({ model: e.model, var: 'cloud', leadDay: e.leadDay, t: e.t, value: Math.max(e.low, e.mid) });
+	}
 	const obs = obsFor(station.id, Date.now() - (pastDays + 1) * DAY);
 	const ins = insErr();
 	let n = 0;
@@ -159,7 +174,10 @@ export function snapshot(model: string, station: string, issued: number, series:
 		series.times.forEach((t, i) => {
 			if (t <= issued || t > horizon || t % (3 * HOUR) !== 0) return;
 			for (const v of VERIFY_VARS) {
-				const x = series.values[v]?.[i];
+				// Cloud is scored as max(low, mid); sources without layers aren't scored for it.
+				const lo = series.values.cloudLow?.[i];
+				const mi = series.values.cloudMid?.[i];
+				const x = v === 'cloud' ? (lo === null || lo === undefined || mi === null || mi === undefined ? null : Math.max(lo, mi)) : series.values[v]?.[i];
 				if (x === null || x === undefined || Number.isNaN(x)) continue;
 				ins.run(model, station, issued, t, v, v === 'precip' ? (x >= 0.1 ? 1 : 0) : x);
 			}
@@ -190,7 +208,7 @@ export function scorePending(): number {
 /** Forecast Aether (and the non-archived sources) at each verification station, and snapshot. */
 export async function snapshotStations(stations: Station[]) {
 	const issued = Math.floor(Date.now() / HOUR) * HOUR;
-	const vars: VarKey[] = [...VERIFY_VARS, 'code', 'windDir'];
+	const vars: VarKey[] = [...new Set<VarKey>([...VERIFY_VARS, ...VERIFY_FETCH, 'code', 'windDir'])];
 	const det = await src.deterministic(
 		stations.map((s) => s.lat),
 		stations.map((s) => s.lon),
@@ -218,7 +236,8 @@ export async function snapshotStations(stations: Station[]) {
 			windSpeed: b.hours.map((h) => h.windSpeed?.mean ?? null),
 			gust: b.hours.map((h) => h.gust?.mean ?? null),
 			pressure: b.hours.map((h) => h.pressure?.mean ?? null),
-			cloud: b.hours.map((h) => h.cloud?.mean ?? null),
+			cloudLow: b.hours.map((h) => h.cloudLow ?? null),
+			cloudMid: b.hours.map((h) => h.cloudMid ?? null),
 			// Aether calls rain when its probability is at least 50%.
 			precip: b.hours.map((h) => (h.pop === undefined ? null : h.pop >= 50 ? 1 : 0))
 		};
@@ -254,7 +273,46 @@ export function recomputeSkill() {
 		});
 	}
 	kvSet('skill:rows', out, 30 * DAY);
+	fitBlends();
 	return out.length;
+}
+
+/** Backtest blending methods per variable and lead day on the last three weeks of errors. */
+export function fitBlends() {
+	const since = Date.now() - 21 * DAY;
+	const vars: SkillVar[] = ['temp', 'dewpoint', 'windSpeed', 'gust', 'pressure', 'cloud', 'precip'];
+	const q = db().prepare("SELECT model, station, t, fc, ob FROM errors WHERE var = ? AND lead_day = ? AND t >= ? AND model != 'aether'");
+	const learned = new Map<string, LearnedBlend>();
+	const summary: { variable: string; leadDay: number; method: string; rows: number; test: Record<string, number>; bestSingle: { model: string; rmse: number }; weights: Record<string, number> }[] = [];
+	for (const v of vars)
+		for (let d = 0; d <= 5; d++) {
+			const rows = q.all(v, d, since) as { model: string; station: string; t: number; fc: number; ob: number }[];
+			const r = fitStack(rows, { biasCorrect: BIAS_CORRECTED.includes(v) });
+			if (!r) continue;
+			const l: LearnedBlend = { method: r.method, weights: r.weights, test: r.test as Record<string, number>, bestSingle: r.bestSingle, rows: r.rows };
+			learned.set(`${v}|${d}`, l);
+			summary.push({ variable: v, leadDay: d, ...l });
+		}
+	setLearned(learned);
+	kvSet('skill:blend', summary, 30 * DAY);
+	return summary.length;
+}
+
+/**
+ * One-off fix for history recorded with the old gust and cloud definitions: drop it and
+ * re-bootstrap from the archives on the next verification run.
+ */
+export function migrateVerification() {
+	if (kvGet('migration:v2', true)) return;
+	const d = db();
+	d.transaction(() => {
+		d.prepare("DELETE FROM errors WHERE var IN ('gust', 'cloud')").run();
+		d.prepare("DELETE FROM pending WHERE var IN ('gust', 'cloud')").run();
+		d.prepare("DELETE FROM obs WHERE var = 'gust'").run();
+	})();
+	kvSet('verify:rebootstrap', true, 30 * DAY);
+	kvSet('migration:v2', true, 3650 * DAY);
+	log('verification: migrated gust and cloud definitions; history will be rebuilt');
 }
 
 export function errorCount(): number {
@@ -268,13 +326,14 @@ export async function runVerification() {
 		return;
 	}
 	// Bootstrap: on first run, pull METAR history so the previous-runs scores have something to match.
-	const first = errorCount() < 500;
+	const first = errorCount() < 500 || !!kvGet('verify:rebootstrap', true)?.value;
 	// Runs are 6 h apart, so the last day of archived forecasts covers the gap with overlap.
 	const pastDays = first ? config.verify.bootstrapDays : 1;
 	if (first) {
 		const hist = await src.metarHistory(stations.map((s) => s.id), Math.min(pastDays * 24, 360));
 		storeObs(hist);
 		log(`verification bootstrap: ${hist.length} historic METARs for ${stations.length} stations`);
+		kvSet('verify:rebootstrap', false, DAY);
 	}
 	let n = 0;
 	for (const s of stations) {

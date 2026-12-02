@@ -37,8 +37,9 @@ export const SKILL_OF: Record<VarKey, SkillVar> = {
 	gust: 'gust'
 };
 
-/** Variables where an additive bias correction is applied. */
-export const BIAS_CORRECTED: SkillVar[] = ['temp', 'dewpoint', 'windSpeed', 'gust', 'pressure'];
+/** Variables where an additive bias correction is applied. Gusts are not: METARs only report
+ *  a gust when it's well above the mean wind, so a gust "bias" is mostly a definition gap. */
+export const BIAS_CORRECTED: SkillVar[] = ['temp', 'dewpoint', 'windSpeed', 'pressure'];
 
 /** Typical day-0 RMSE of an average model, and how fast it grows per lead day. */
 const BASELINE: Record<SkillVar, { rmse: number; growth: number }> = {
@@ -176,4 +177,54 @@ export function modelSkill(model: string, v: VarKey, leadDay: number, station?: 
 	}
 	const rmse = Math.sqrt(mse);
 	return { rmse, bias, weight: 1 / mse, n, verified: n >= 10 };
+}
+
+// ---------------- learned (backtested) weights ----------------
+
+export interface LearnedBlend {
+	method: string;
+	weights: Record<string, number>;
+	test: Record<string, number>;
+	bestSingle: { model: string; rmse: number };
+	rows: number;
+}
+
+let learned = new Map<string, LearnedBlend>();
+
+export function setLearned(m: Map<string, LearnedBlend>) {
+	learned = m;
+}
+export function learnedTable() {
+	return learned;
+}
+
+/** Learned blend for a variable and lead day (falls back to the nearest shorter lead). */
+export function learnedFor(v: VarKey, leadDay: number): LearnedBlend | undefined {
+	const sv = SKILL_OF[v];
+	// Wind direction and weather codes keep inverse-error weights.
+	if (v === 'windDir' || v === 'code') return undefined;
+	for (let d = leadDay; d >= Math.max(0, leadDay - 1); d--) {
+		const l = learned.get(`${sv}|${d}`);
+		if (l) return l;
+	}
+	return undefined;
+}
+
+/**
+ * Re-weight a set of deterministic models using the learned blend. `base` holds each model's
+ * current (inverse-error) weight. Models the backtest knows about share the same total weight
+ * according to the learned proportions; models it has never seen keep their base weight.
+ */
+export function applyLearned(models: string[], base: number[], l: LearnedBlend | undefined): number[] {
+	if (!l) return base;
+	let knownBase = 0;
+	let knownLearned = 0;
+	models.forEach((m, i) => {
+		if (m in l.weights) {
+			knownBase += base[i];
+			knownLearned += l.weights[m];
+		}
+	});
+	if (knownLearned <= 0 || knownBase <= 0) return base;
+	return models.map((m, i) => (m in l.weights ? (l.weights[m] / knownLearned) * knownBase : base[i]));
 }

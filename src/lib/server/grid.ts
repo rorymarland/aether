@@ -8,7 +8,7 @@ import { config } from './config.ts';
 import { kvGet, kvSet, markSource } from './db.ts';
 import * as src from './sources/index.ts';
 import { budgetLeft, GRID_VARS } from './sources/openmeteo.ts';
-import { modelSkill } from './blend/skill.ts';
+import { applyLearned, learnedFor, modelSkill } from './blend/skill.ts';
 import { modelInfo } from '#lib/shared/models.ts';
 import type { GridMeta, GridPayload, GridVar, Series } from '#lib/shared/types.ts';
 import { log } from './verify.ts';
@@ -94,6 +94,19 @@ export async function buildGrid(): Promise<void> {
 		const fields = new Map<GridVar, Float32Array>(GRID_OUT.map((v) => [v, new Float32Array(nT * N).fill(NaN)]));
 		const usedModels = new Set<string>();
 
+		// Backtested blend weights, as a per-model multiplier on the inverse-error weight
+		// (computed once per variable and lead day, assuming all grid models are present).
+		const gridFam = new Map<string, number>();
+		for (const m of models) gridFam.set(modelInfo(m).family, (gridFam.get(modelInfo(m).family) ?? 0) + 1);
+		const factor = new Map<string, number>();
+		for (const v of ['temp', 'precip', 'windSpeed', 'gust', 'cloud', 'pressure'] as const)
+			for (let d = 0; d <= Math.ceil(config.grid.hours / 24); d++) {
+				const base = models.map((m) => modelSkill(m, v, d).weight / Math.sqrt(gridFam.get(modelInfo(m).family) ?? 1));
+				const nw = applyLearned(models, base, learnedFor(v, d));
+				models.forEach((m, i) => factor.set(`${m}|${v}|${d}`, base[i] > 0 ? nw[i] / base[i] : 1));
+			}
+		const fac = (m: string, v: string, d: number) => factor.get(`${m}|${v}|${d}`) ?? 1;
+
 		for (let p = 0; p < N; p++) {
 			const ss: Series[] = series[p] ?? [];
 			const idx = ss.map((s) => new Map(s.times.map((t, i) => [t, i])));
@@ -125,12 +138,12 @@ export async function buildGrid(): Promise<void> {
 						const sk = modelSkill(s.model, v, lead);
 						let xc = x - sk.bias;
 						if (v !== 'temp' && v !== 'pressure') xc = Math.max(0, xc);
-						add(v, xc, sk.weight * fw);
+						add(v, xc, sk.weight * fw * fac(s.model, v, lead));
 					}
 					const spd = val('windSpeed');
 					const dir = val('windDir');
 					if (spd !== null && dir !== null) {
-						const w = modelSkill(s.model, 'windSpeed', lead).weight * fw;
+						const w = modelSkill(s.model, 'windSpeed', lead).weight * fw * fac(s.model, 'windSpeed', lead);
 						const r = (dir * Math.PI) / 180;
 						// Direction is "from", so the vector points the opposite way.
 						add('windU', -spd * Math.sin(r), w);

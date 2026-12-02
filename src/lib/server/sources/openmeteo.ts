@@ -33,6 +33,9 @@ export const GRID_VARS: VarKey[] = ['temp', 'precip', 'windSpeed', 'windDir', 'g
 
 /** Variables we can verify against METAR observations. */
 export const VERIFY_VARS: VarKey[] = ['temp', 'dewpoint', 'windSpeed', 'gust', 'pressure', 'cloud', 'precip'];
+/** What we fetch to score them. Airfield ceilometers can't see high cloud, so "cloud" is scored
+ *  as the larger of low and mid cloud rather than total cover. */
+export const VERIFY_FETCH: VarKey[] = ['temp', 'dewpoint', 'windSpeed', 'gust', 'pressure', 'cloudLow', 'cloudMid', 'precip'];
 
 /** Model ids that Open-Meteo rejected (unknown model). Skipped until restart. */
 const rejected = new Set<string>();

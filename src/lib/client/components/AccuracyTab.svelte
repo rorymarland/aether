@@ -2,7 +2,8 @@
 	import type { SkillRow } from '#lib/shared/types.ts';
 	import { ago } from '../scales.ts';
 
-	type SkillResp = { rows: SkillRow[]; samples: number; since: number | null; stations: { id: string; name: string }[] };
+	type Blend = { variable: string; leadDay: number; method: string; rows: number; test: Record<string, number>; bestSingle: { model: string; rmse: number }; weights: Record<string, number> };
+	type SkillResp = { rows: SkillRow[]; blend?: Blend[]; samples: number; since: number | null; stations: { id: string; name: string }[] };
 	let data = $state<SkillResp | null>(null);
 	let failed = $state(false);
 	$effect(() => {
@@ -43,6 +44,28 @@
 		const i = col.findIndex((r) => r.model === 'aether');
 		return i >= 0 ? { pos: i + 1, of: col.length } : null;
 	});
+	const METHOD: Record<string, string> = {
+		'inverse-mse': 'skill-weighted average',
+		'inverse-mse²': 'sharpened skill weights',
+		'top-5': 'best five models',
+		'top-3': 'best three models',
+		best: 'single best model',
+		stacked: 'fitted combination'
+	};
+	const blends = $derived(LEADS.map((d) => data?.blend?.find((b) => b.variable === v && b.leadDay === d)));
+	const labelOf = (m: string) => data?.rows.find((r) => r.model === m)?.label ?? m;
+	const topWeights = (b: Blend) =>
+		Object.entries(b.weights)
+			.filter(([, w]) => w >= 0.05)
+			.sort((a, b) => b[1] - a[1])
+			.slice(0, 3)
+			.map(([m, w]) => `${labelOf(m)} ${Math.round(w * 100)}%`)
+			.join(', ');
+	const gain = (b: Blend) => {
+		const base = b.test['inverse-mse'];
+		const got = b.test[b.method];
+		return base && got ? Math.round((1 - got / base) * 100) : 0;
+	};
 	const unit = $derived(VARS.find((x) => x.id === v)!.unit);
 	const shade = (mae: number | undefined, i: number) => {
 		if (mae === undefined) return 0;
@@ -98,6 +121,26 @@
 			{/each}
 		</tbody>
 	</table>
+	{#if blends.some(Boolean)}
+		<h4>How Aether blends {VARS.find((x) => x.id === v)!.label.toLowerCase()}</h4>
+		<p class="lede">
+			Every six hours Aether replays the last three weeks, tries six ways of combining the models, and keeps whichever scored
+			best on days it hadn't seen.
+		</p>
+		<ul class="blends">
+			{#each blends as b, d (d)}
+				{#if b}
+					<li>
+						<span class="day">{d === 0 ? 'Today' : `+${d}`}</span>
+						<span>
+							<b>{METHOD[b.method] ?? b.method}</b>{#if gain(b) > 0}, {gain(b)}% lower error than plain skill weights{/if}.
+							<span class="w">{topWeights(b)}</span>
+						</span>
+					</li>
+				{/if}
+			{/each}
+		</ul>
+	{/if}
 	<p class="foot">
 		{data.samples.toLocaleString('en-GB')} scored forecasts since {ago(data.since)}. Stations: {data.stations.map((s) => s.id).join(', ')}.
 		Aether's own score starts once its first snapshots have verified, a few hours after start-up.
@@ -131,6 +174,31 @@
 		background: var(--accent);
 		border-color: var(--accent);
 		color: white;
+	}
+	h4 {
+		margin: 20px 0 2px;
+		font-size: 0.95rem;
+	}
+	.blends {
+		list-style: none;
+		padding: 0;
+		margin: 8px 0;
+		font-size: 0.85rem;
+		line-height: 1.4;
+	}
+	.blends li {
+		display: grid;
+		grid-template-columns: 3.5em 1fr;
+		gap: 8px;
+		padding: 4px 0;
+		border-top: 1px solid var(--rule);
+	}
+	.blends .day {
+		color: var(--ink-2);
+	}
+	.blends .w {
+		display: block;
+		color: var(--ink-2);
 	}
 	.headline {
 		font-size: 1.05rem;

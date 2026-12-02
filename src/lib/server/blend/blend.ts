@@ -17,7 +17,7 @@
 //      with the numbers next to it.
 import { ensembleInfo, modelInfo } from '#lib/shared/models.ts';
 import type { BlendedDay, BlendedHour, ModelWeight, Quantiles, Series, VarKey } from '#lib/shared/types.ts';
-import { modelSkill } from './skill.ts';
+import { applyLearned, learnedFor, modelSkill } from './skill.ts';
 import { circularMean, clamp, mixtureQuantiles, weightedMean, weightedQuantiles } from './stats.ts';
 
 const HOUR = 3600_000;
@@ -177,6 +177,17 @@ export function blend(series: Series[], opts: BlendOptions = {}): BlendResult {
 				store(corr, s.id, v)[h] = xc;
 				store(wts, s.id, v)[h] = w;
 				store(sig, s.id, v)[h] = sigma;
+			}
+			// Swap in backtested weights for the deterministic models, if we have them.
+			const l = learnedFor(v, leadDay);
+			if (l) {
+				const detI = pool.kinds.map((k, i) => (k === 'det' ? i : -1)).filter((i) => i >= 0);
+				const ids = detI.map((i) => pool.ids[i]);
+				const nw = applyLearned(ids, detI.map((i) => pool.ws[i]), l);
+				detI.forEach((i, j) => {
+					pool.ws[i] = nw[j];
+					store(wts, pool.ids[i], v)[h] = nw[j];
+				});
 			}
 			pools.set(v, pool);
 		}
@@ -366,6 +377,10 @@ export function blend(series: Series[], opts: BlendOptions = {}): BlendResult {
 			return has ? modelSkill(m, 'temp', d, opts.station).weight / Math.sqrt(famCount.get(modelInfo(m).family) ?? 1) : 0;
 		})
 	);
+	for (let d = 0; d < 7; d++) {
+		const nw = applyLearned(detModels, byLeadRaw.map((r) => r[d]), learnedFor('temp', d));
+		byLeadRaw.forEach((r, i) => (r[d] = byLeadRaw[i][d] > 0 ? nw[i] : 0));
+	}
 	const sums = Array.from({ length: 7 }, (_, d) => byLeadRaw.reduce((a, r) => a + r[d], 0));
 	const weights: ModelWeight[] = detModels
 		.map((m, i) => {
@@ -428,13 +443,21 @@ export function blendGridValue(values: (number | null)[], models: string[], v: V
 	let w = 0;
 	const fam = new Map<string, number>();
 	for (let i = 0; i < models.length; i++) if (values[i] !== null) fam.set(modelInfo(models[i]).family, (fam.get(modelInfo(models[i]).family) ?? 0) + 1);
+	const present: string[] = [];
+	const base: number[] = [];
+	const xs: number[] = [];
 	for (let i = 0; i < models.length; i++) {
 		const x = values[i];
 		if (x === null || x === undefined) continue;
 		const sk = modelSkill(models[i], v, leadDay);
-		const wi = sk.weight / Math.sqrt(fam.get(modelInfo(models[i]).family) ?? 1);
-		s += (x - sk.bias) * wi;
-		w += wi;
+		present.push(models[i]);
+		base.push(sk.weight / Math.sqrt(fam.get(modelInfo(models[i]).family) ?? 1));
+		xs.push(x - sk.bias);
+	}
+	const ws = applyLearned(present, base, learnedFor(v, leadDay));
+	for (let i = 0; i < xs.length; i++) {
+		s += xs[i] * ws[i];
+		w += ws[i];
 	}
 	return w > 0 ? s / w : NaN;
 }

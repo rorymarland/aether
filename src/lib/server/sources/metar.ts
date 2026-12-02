@@ -61,8 +61,10 @@ export function parseMetar(m: MetarJson): Observation {
 		dewpoint: m.dewp ?? undefined,
 		windSpeed: m.wspd === null || m.wspd === undefined ? undefined : m.wspd * KT_TO_KMH,
 		windDir: wdir,
-		// No reported gust means the gust is the mean wind, which is what models approximate.
-		gust: m.wgst ? m.wgst * KT_TO_KMH : m.wspd !== null && m.wspd !== undefined ? m.wspd * KT_TO_KMH : undefined,
+		// Only a reported gust counts. METARs omit gusts unless they exceed the mean by ~10 kt, so
+		// "no gust group" is not the same as "gust = mean wind", and treating it so made every
+		// model look 10–20 km/h too gusty.
+		gust: m.wgst ? m.wgst * KT_TO_KMH : undefined,
 		pressure: m.slp ?? m.altim ?? undefined,
 		visibility: visM,
 		cloud: cloudPct(m.clouds, m.rawOb),

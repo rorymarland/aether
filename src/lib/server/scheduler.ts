@@ -4,7 +4,7 @@ import { config } from './config.ts';
 import { buildGrid, getGrid, gridMissing } from './grid.ts';
 import { refreshRadar } from './radar/index.ts';
 import { getPoint, getWarnings } from './point.ts';
-import { collectObs, errorCount, log, prune, recomputeSkill, runVerification, savedLocations, scorePending } from './verify.ts';
+import { collectObs, errorCount, log, migrateVerification, prune, recomputeSkill, runVerification, savedLocations, scorePending } from './verify.ts';
 
 const MIN = 60_000;
 let started = false;
@@ -33,6 +33,7 @@ export function startScheduler() {
 	started = true;
 	log(`starting${config.mock ? ' in MOCK mode' : ''}; data dir ${config.dataDir}`);
 	try {
+		migrateVerification();
 		recomputeSkill();
 	} catch (e) {
 		log('skill load failed', e);
