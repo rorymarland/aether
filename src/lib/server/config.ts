@@ -73,9 +73,9 @@ export const config = {
 		step: num('AETHER_WIDE_STEP', 2),
 		hours: num('AETHER_WIDE_HOURS', num('AETHER_GRID_HOURS', 72)),
 		models: list('AETHER_WIDE_MODELS', ['ecmwf_ifs025']),
-		refreshMinutes: num('AETHER_WIDE_REFRESH_MIN', 360),
+		refreshMinutes: num('AETHER_WIDE_REFRESH_MIN', 720),
 		/** Open-Meteo calls to keep in hand for point forecasts before building it. */
-		reserve: num('AETHER_WIDE_RESERVE', 1500)
+		reserve: num('AETHER_WIDE_RESERVE', 800)
 	},
 
 	point: {
@@ -89,7 +89,7 @@ export const config = {
 		),
 		days: num('AETHER_FORECAST_DAYS', 10),
 		/** Saved-location refresh interval. */
-		refreshMinutes: num('AETHER_POINT_REFRESH_MIN', 60),
+		refreshMinutes: num('AETHER_POINT_REFRESH_MIN', 180),
 		/** Cache lifetime for ad-hoc map clicks. */
 		adhocCacheMinutes: num('AETHER_ADHOC_CACHE_MIN', 45)
 	},
@@ -98,7 +98,7 @@ export const config = {
 		/** Explicit ICAO list; if empty, the nearest N METAR stations to saved locations are used. */
 		icao: list('AETHER_VERIFY_ICAO', []),
 		stations: num('AETHER_VERIFY_STATIONS', 6),
-		refreshMinutes: num('AETHER_VERIFY_REFRESH_MIN', 360),
+		refreshMinutes: num('AETHER_VERIFY_REFRESH_MIN', 720),
 		bootstrapDays: num('AETHER_VERIFY_BOOTSTRAP_DAYS', 10),
 		/** Half-life of error memory, days. */
 		halfLifeDays: num('AETHER_SKILL_HALFLIFE_DAYS', 10),

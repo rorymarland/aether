@@ -5,6 +5,8 @@ import { buildGrid, getGrid, gridMissing } from './grid.ts';
 import { refreshRadar } from './radar/index.ts';
 import { getPoint, getWarnings } from './point.ts';
 import { pruneSatellite } from './satellite.ts';
+import { BudgetError, runAs } from './http.ts';
+import { budgetLeft } from './sources/openmeteo.ts';
 import { collectObs, errorCount, log, migrateVerification, prune, recomputeSkill, runVerification, savedLocations, scorePending } from './verify.ts';
 
 const MIN = 60_000;
@@ -13,9 +15,11 @@ let started = false;
 function every(name: string, minutes: number, fn: () => Promise<unknown>, initialDelayMs = 0) {
 	const run = async () => {
 		try {
-			await fn();
+			// Scheduled work gives way to people using the app when the API allowance runs low.
+			await runAs(name, 'background', fn);
 		} catch (e) {
-			log(`${name} failed:`, (e as Error).stack ?? e);
+			if (e instanceof BudgetError) log(`${name}: ${e.message}`);
+			else log(`${name} failed:`, (e as Error).stack ?? e);
 		} finally {
 			setTimeout(run, minutes * MIN).unref?.();
 		}
@@ -25,6 +29,11 @@ function every(name: string, minutes: number, fn: () => Promise<unknown>, initia
 
 export async function refreshSavedLocations() {
 	for (const l of savedLocations()) {
+		// Low on allowance: keep the forecasts we have rather than half-refreshing them.
+		if (budgetLeft() < 200) {
+			log('saved locations: refresh skipped, Open-Meteo budget low');
+			return;
+		}
 		await getPoint(l.lat, l.lon, { name: l.name, saved: true, force: true });
 	}
 }

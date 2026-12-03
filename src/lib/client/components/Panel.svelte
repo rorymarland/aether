@@ -276,7 +276,7 @@
 						</li>
 					{/each}
 				</ul>
-				<p class="foot">Bars show the likely range of the day's low and high. Last column is peak gust in {wu}. Updated {ago(forecast.generatedAt)}.</p>
+				<p class="foot">Bars show the likely range of the day's low and high. Last column is peak gust in {wu}. Updated {ago(forecast.generatedAt)}.{#if forecast.budgetLimited} Today's weather-data allowance is running low, so this is the most recent forecast rather than a fresh one.{/if}</p>
 			</section>
 		{:else if tab === 'charts'}
 			<ChartsTab {forecast} {selected} {onselect} {windUnit} />

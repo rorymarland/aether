@@ -8,6 +8,7 @@
 		mock: boolean;
 		sources: { id: string; label: string; ok: number; last_success: number | null; last_error: string | null; last_error_at: number | null; note: string | null }[];
 		usage: { provider: string; calls: number; weight: number }[];
+		openMeteoPausedUntil?: number;
 		budget: { openMeteo: number; metOfficeSpot: number };
 		grid: { points: number; step: number; models: string[]; estimatedCost: number };
 		models: string[];
@@ -23,6 +24,20 @@
 	});
 	const om = $derived(s?.usage.find((u) => u.provider === 'open-meteo'));
 	const spot = $derived(s?.usage.find((u) => u.provider === 'met-office-spot'));
+	const PURPOSE: Record<string, string> = {
+		app: 'People using the app',
+		grid: 'UK map grid',
+		'grid-wide': 'Wide-area map grid',
+		'saved locations': 'Saved places, refreshed',
+		verification: 'Scoring models against observations',
+		observations: 'Observations'
+	};
+	const byPurpose = $derived(
+		(s?.usage ?? [])
+			.filter((u) => u.provider.startsWith('open-meteo#'))
+			.map((u) => ({ label: PURPOSE[u.provider.slice(11)] ?? u.provider.slice(11), weight: u.weight }))
+			.sort((a, b) => b.weight - a.weight)
+	);
 </script>
 
 {#if !s}
@@ -38,6 +53,17 @@
 		<div class="bar"><div style="width:{Math.min(100, ((om?.weight ?? 0) / s.budget.openMeteo) * 100)}%"></div></div>
 		<span class="num">{Math.round(om?.weight ?? 0).toLocaleString('en-GB')} of {s.budget.openMeteo.toLocaleString('en-GB')}</span>
 	</div>
+	{#if s.openMeteoPausedUntil}
+		<p class="warn">Open-Meteo has refused more requests from this internet connection today, possibly because of other apps on the same network. Aether is showing its most recent forecasts until {new Date(s.openMeteoPausedUntil).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}.</p>
+	{/if}
+	{#if byPurpose.length}
+		<ul class="purpose">
+			{#each byPurpose as p (p.label)}
+				<li><span>{p.label}</span><span class="num">{Math.round(p.weight).toLocaleString('en-GB')}</span></li>
+			{/each}
+		</ul>
+		<p class="note">Scheduled work stops at 80% of the budget so the rest is kept for opening forecasts.</p>
+	{/if}
 	{#if s.keys.metOfficeSpot}
 		<div class="meter">
 			<span>Met Office Spot</span>
@@ -185,5 +211,34 @@
 	}
 	code {
 		font-size: 0.85em;
+	}
+	.purpose {
+		list-style: none;
+		padding: 0;
+		margin: 6px 0 0 0;
+		font-size: 0.82rem;
+	}
+	.purpose li {
+		display: flex;
+		justify-content: space-between;
+		padding: 3px 0;
+		border-bottom: 1px solid var(--rule);
+		color: var(--ink-2);
+	}
+	.purpose .num {
+		color: var(--ink);
+		font-variant-numeric: tabular-nums;
+	}
+	.note {
+		font-size: 0.75rem;
+		color: var(--ink-2);
+		margin: 4px 0 0;
+	}
+	.warn {
+		font-size: 0.82rem;
+		line-height: 1.45;
+		border-left: 3px solid #d39b1c;
+		padding: 4px 8px;
+		margin: 8px 0;
 	}
 </style>

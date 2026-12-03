@@ -8,6 +8,7 @@ import { radarPoint } from './radar/index.ts';
 import { ensembleInfo, modelInfo } from '#lib/shared/models.ts';
 import type { PointForecast, Series, VarKey, Warning } from '#lib/shared/types.ts';
 import { nearestStation, log } from './verify.ts';
+import { openMeteoPausedUntil, openMeteoRoom } from './http.ts';
 
 const MIN = 60_000;
 const ALL_VARS = Object.keys(OM_VARS) as VarKey[];
@@ -49,6 +50,11 @@ export async function getPoint(lat: number, lon: number, opts: PointOpts = {}): 
 	}
 	const running = inflight.get(key);
 	if (running) return running;
+	// Out of Open-Meteo allowance: an older forecast beats one built from a couple of sources.
+	if (openMeteoPausedUntil() || openMeteoRoom() < 80) {
+		const old = kvGet<PointForecast>(key, true);
+		if (old) return withNowcast({ ...old.value, name: opts.name ?? old.value.name, budgetLimited: true });
+	}
 	const p = build(lat, lon, opts)
 		.then((f) => {
 			const ttl = (opts.saved ? config.point.refreshMinutes + 15 : config.point.adhocCacheMinutes) * MIN;

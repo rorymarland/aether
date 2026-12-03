@@ -113,6 +113,8 @@ export interface PointForecast {
 	lon: number;
 	name?: string;
 	generatedAt: number;
+	/** Served from an older forecast because today's Open-Meteo allowance ran low. */
+	budgetLimited?: boolean;
 	hours: BlendedHour[];
 	days: BlendedDay[];
 	/** Raw per-model series (deterministic only) for spaghetti plots. */

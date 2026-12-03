@@ -3,6 +3,7 @@ import type { RequestHandler } from './$types';
 import { db, sourceStatuses, dayKey } from '#lib/server/db.ts';
 import { config } from '#lib/server/config.ts';
 import { estimateGridCost, gridPoints } from '#lib/server/grid.ts';
+import { openMeteoPausedUntil } from '#lib/server/http.ts';
 
 export const GET: RequestHandler = async () => {
 	const usage = db().prepare('SELECT provider, calls, weight FROM api_usage WHERE day = ?').all(dayKey());
@@ -16,6 +17,7 @@ export const GET: RequestHandler = async () => {
 		mock: config.mock,
 		sources: sourceStatuses(),
 		usage,
+		openMeteoPausedUntil: openMeteoPausedUntil() || undefined,
 		budget: { openMeteo: config.openMeteo.dailyBudget, metOfficeSpot: config.metoffice.spotDailyBudget },
 		grid: { points: gridPoints().pts.length, step: config.grid.step, models: config.grid.models, estimatedCost: Math.round(estimateGridCost()) },
 		wide: config.wide.enabled ? { points: gridPoints('wide').pts.length, step: config.wide.step, models: config.wide.models, estimatedCost: Math.round(estimateGridCost('wide')) } : null,

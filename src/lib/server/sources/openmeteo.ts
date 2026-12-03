@@ -2,7 +2,7 @@
 // individually, their ensembles, and an archive of previous model runs (used for verification).
 // Docs: https://open-meteo.com/en/docs  · Data licence: CC BY 4.0, attribution required.
 import { config } from '../config.ts';
-import { fetchJson, HttpError, qs } from '../http.ts';
+import { fetchJson, HttpError, openMeteoPausedUntil, openMeteoRoom, qs } from '../http.ts';
 import { markSource, usageToday } from '../db.ts';
 import type { Series, VarKey } from '#lib/shared/types.ts';
 import { ensembleInfo } from '#lib/shared/models.ts';
@@ -48,8 +48,9 @@ function weightFor(nLoc: number, nVars: number, nModels: number, days: number): 
 	return nLoc * Math.max(1, (nVars * nModels) / 10) * Math.max(1, days / 14);
 }
 
+/** Room left today for scheduled work (which stops at 80% of the budget). */
 export function budgetLeft(): number {
-	return config.openMeteo.dailyBudget - usageToday('open-meteo').weight;
+	return openMeteoPausedUntil() ? 0 : openMeteoRoom('background');
 }
 
 type OMResponse = {
